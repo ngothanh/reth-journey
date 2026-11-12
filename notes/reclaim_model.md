@@ -715,3 +715,264 @@ record someone else holds is Rule 2's exhibit with a different first line.
   it), the payload stores and loads (their ordering against the scan is C5's fence
   question), and `Drop` (ordered by the hand-over that gave it `&mut`).
 
+
+---
+
+## §11 When a round runs  (C4, lesson L26)
+
+### What it is, and where it lives
+
+A round is expensive (it scans every record), so it must not run on every `retire`, and it
+must not run on two threads for the same garbage. The **`Trigger`** decides both: *when* a
+round starts, and *which thread owns it*. It is a component the scheme embeds, like the
+pile (C2) and the registry (C3), not a field of `Domain`. The scheme owns it because the
+scheme is what knows when to clean: hazard pointers' threshold uses the registry's record
+count, and epoch may not want a count at all (crossbeam collects every 128 pins and keeps
+no global count). `Domain` stays a thin handle that passes `retire` on to the scheme.
+
+### Why a count at all
+
+The pile is a lock-free list, and it cannot report its length without a walk. The
+**count** is a cheap stand-in for that length: `+n` when objects are retired, `−freed`
+after a round, one load to read it.
+
+### The threshold: `max(1000, 2 × records)`
+
+The **threshold** is the smallest number of waiting objects at which the count starts a
+round. The scan reads every record once per round, ≈ 100 ns each. At most `records`
+objects can be protected (one address per record), so a round frees at least
+`threshold − records ≥ records` objects:
+
+```
+scan cost per freed object  ≤  (records × 100 ns) ÷ (2 × records − records)  =  ≈ 100 ns
+```
+
+for any number of records. With `1 ×` a round could free nothing and waste its whole scan.
+The `max(1000, …)` floor keeps a small registry from running a round every few retires.
+The same formula bounds the garbage waiting to O(records).
+
+### The owner: one compare-exchange
+
+When the count reaches the threshold, every retiring thread may see it. Each tries
+`count.compare_exchange(c, 0)`; exactly one succeeds and owns a round of `c` objects.
+The others fail, reload, see a small count and do nothing.
+
+### Rule — the count is signed
+
+`retire` pushes, *then* counts. A round can take a node between the two:
+
+```
+start: count = 0, pile empty
+1. T1: pile.push(X)                     pile = [X]   count = 0    (not counted yet)
+2. T2: owns a time round, taken = 0                  count = 0
+3. T2: takes the pile, frees X; freed = 1
+4. T2: after_round: count += 0 − 1                   count = −1
+5. T1: count += 1                                    count = 0    (right again)
+```
+
+With k threads in that window the count dips to −k. Unsigned, `0 − 1` wraps to
+≈ 1.8 × 10¹⁹, and every threshold check in the window starts a round for a handful of
+nodes. Signed, the check sees `−1 ≥ 1000` → false.
+
+### The time trigger
+
+A slow retirer may never reach the threshold, so a round also runs when **`due`** has
+passed (every 2 s). There is no timer thread: the clock is read only inside `retire`.
+
+- The compare-exchange `due → now + 2 s` picks one time owner.
+- The time owner takes the count with **`swap(0)`**, so the two triggers split the count.
+  If both claimed it, `after_round` would subtract the same objects twice and the count
+  would drift low by a whole threshold.
+- **Limit, to state in the docs**: a *stopped* retirer's garbage waits for `cleanup()` or
+  teardown. The time trigger frees a slow retirer's garbage, not a silent one's.
+
+### Check order: count first, clock second
+
+The count check is free (`fetch_add` returns the value). A count-triggered round moves
+`due` forward, so a clock read after it could only say "not due". So the clock is read only
+when the count trigger did not fire — which, in a steady stream, is 999 retires in 1,000.
+
+### The three rules of the `Trigger`
+
+1. `after_round(taken, freed)` adds `taken − freed`; the result may be negative.
+2. A count-triggered round also moves `due` forward.
+3. The time owner takes the count with `swap(0)` and gives back a result ≤ 0.
+
+### Cost — predictions, measured in L29 and L30
+
+| Suspect | Predicted, per retired object, 8 threads |
+|---|---|
+| one shared `count.fetch_add` per object | ≈ 125 ns (Part 8's one-head cost) |
+| one per chain of 20 | ≈ 0.8 + 125/20 ≈ 7 ns |
+| one per thread-local batch of 64 | ≈ 0.8 + 125/64 ≈ 3 ns |
+| a clock read on 999 of 1,000 retires | tens of ns (unmeasured on the M2) |
+
+Built per call first; the benches decide about batching (per-thread batching needs the
+thread cache the ladder deferred). `count` and `due` sit on separate cache lines: `due` is
+read often and written rarely, and must not be invalidated by every `fetch_add`.
+
+### The signatures
+
+```rust
+// trigger.rs (C4)
+pub(crate) struct Trigger {
+    count: CachePadded<AtomicIsize>,   // retired, not yet freed; signed
+    due: CachePadded<AtomicU64>,       // ns; a round runs once now ≥ due
+}
+
+impl Trigger {
+    pub(crate) fn new() -> Self;       // due = now + period
+
+    /// After a retire added `n` objects to the pile. `Some(taken)`: this thread owns a
+    /// round and is responsible for `taken` counted objects (count trigger first, then
+    /// the clock).
+    pub(crate) fn on_retire(&self, n: isize, threshold: isize) -> Option<isize>;
+
+    /// The owner reports back. Adds `taken − freed`, which may leave the count below zero.
+    pub(crate) fn after_round(&self, taken: isize, freed: isize);
+}
+
+// in a scheme (C5 for real; C4's test scheme for now):
+//   retire: pile.push(obj); if let Some(t) = trigger.on_retire(1, threshold) { round(t) }
+```
+
+### Open — for L27–L30
+
+- **Who runs the round** once a thread owns it: inline, offload, the flattener (L27).
+- **A clock tests can control.** A 2 s period cannot be tested by sleeping; the `Trigger`
+  needs a clock it is given (L30).
+- **`AtomicIsize` and `AtomicU64` are not in `sync.rs` yet**; loom's versions must be
+  exported there before the loom model in L29.
+- **The registry needs a record count** (`len()` without a walk; folly's `hcount_`) for
+  the threshold — C5.
+
+---
+
+## §12 Who pays for a round  (C4, lesson L27)
+
+§11 decided *when* a round starts and *which thread owns it*. This section decides where
+the owned round runs, and who waits for it.
+
+### Three paths
+
+| Path | Who pays | Cost |
+|---|---|---|
+| **inline** | the owner: the `pop` that crossed the threshold runs the whole round | ≈ 8 × 100 ns scan + 1,000 × ≈ 20 ns frees ≈ 20 µs, against ≈ 50 ns for a normal `pop`: p99.9 *is* the round |
+| **offload** | the executor thread runs the round; the owner pays a channel send, plus a wake if the executor sleeps | send ≪ round; a wake is a system call (µs). Spinning instead burns a core |
+| **nested** | nobody recurses: a round owned *inside* a round on the same thread goes to that thread's flattener queue and runs after the outer round | one `Vec` push |
+
+**Offload's two risks.** (1) If the executor runs rounds slower than threads retire,
+rounds and garbage pile up with nothing slowing the retirers: the O(records) bound of §11
+no longer holds. folly warns when more than 10 rounds wait; falling back to inline above a
+backlog limit is a choice for L32. (2) The executor frees memory other cores allocated:
+allocators take their slower remote path, and each node is a cache miss on the executor's
+core. L32 measures both.
+
+### Exhibit — the nested round overflows the stack
+
+```
+T2 stack (no flattener, threshold 1, a chain N1 → … → N10000 whose reclaim retires the child):
+1. round()                       frees N1 → N1.reclaim()
+2.   N1.reclaim()                retires N2 → retire()
+3.     retire()                  T2 owns a round → round()
+4.       round() → N2.reclaim() → retire() → round() → …    30,000 frames deep
+   -> STACK OVERFLOW   (a spawned thread has 2 MB by default)
+```
+
+The flattener asks "am I, this thread, already inside a round?" — a question about one
+thread's stack, so the flag and the queue are `thread_local`, need no atomics, and cover
+every thread that runs rounds, the executor included. The flag is checked *before*
+offloading: otherwise the executor could send a round to its own channel and, with a full
+channel, wait for itself.
+
+### Exhibit — `cleanup()` returns while another round holds the objects
+
+```
+1. T2:   round: take_all → holds all 100 objects             drops = 0
+2. main: cleanup() → runs a round: take_all → empty pile      drops = 0
+3. main: cleanup() returns
+4. main: assert!(drops == 100)                                drops = 0   ← fails (flaky)
+5. T2:   frees its 100                                        drops = 100
+```
+
+**Rule — `cleanup()` runs a round of its own, then waits until no round is owned and
+unfinished.** A *counter*, not a flag (two rounds can run at once). It goes up when a thread
+**wins ownership** — which is before its `take_all`, and also counts rounds waiting in the
+executor's queue or a flattener — and down when the round reports back. Which orderings
+make `cleanup()` see another thread's `+1` is derived in L33 with loom.
+
+### Teardown — free everything, no scan
+
+Every guard holds an `Arc` to the scheme (C3's open item, settled in C5), so the scheme's
+`Drop` cannot run while a guard exists. No reader protects anything, every payload is
+cleared, and a scan would find nothing: teardown frees the whole pile without one.
+
+The executor thread must not hold an `Arc` to the scheme: the scheme would never drop
+(its `Drop` is what stops the executor) — a cycle that leaks the scheme and the thread.
+It holds a **`Weak`**, upgrades it per round, and exits when the upgrade fails. If that
+upgraded `Arc` was the last one, `Drop` runs *on the executor thread*, and must not `join`
+the executor there: the thread would wait for itself.
+
+### `global()`
+
+- Rust never drops `static`s: the global domain's teardown never runs. Its garbage is
+  given back by the OS at exit — free, except that `reclaim` side effects (returning a page
+  to a pool, flushing) never happen, and leak checkers report it. Tests use their own
+  domain and `cleanup()`, never `global()`.
+- Rust has no generic statics (`error[E0401]`), so there is no single
+  `Domain::<R>::global()`: it is written once per concrete scheme
+  (`impl Domain<Hazard> { fn global() }`). C4 writes the pattern for `Leak`.
+
+### Decisions made while writing the signatures (not asked in L27)
+
+- **"Who pays" lives in `Domain`; "when" and "what" stay in the scheme.** Offloading needs
+  a `Weak` to hand the executor, and a flattened round must keep its scheme alive until it
+  runs — both need the `Arc` that only `Domain` holds (`Reclaimer::retire` gets `&self`).
+  So the scheme's `retire` pushes and asks its `Trigger`, and *returns* the round it may
+  now own; `Domain::retire` decides inline / offload / defer and calls the scheme's
+  `run_round`. The `Trigger` (when) and the round itself (what) stay in the scheme, as §11
+  decided.
+- **A round is a token.** `Round` is not `Clone`: holding one is the only way to call
+  `run_round`, so "exactly one owner" is a type, not only a compare-exchange.
+
+### The signatures
+
+```rust
+// reclaimer.rs — the trait gains the round (Leak: retire → None)
+pub struct Round { /* taken: isize — private */ }          // not Clone, not Copy; Send
+
+pub unsafe trait Reclaimer {
+    type Guard: Guard;
+    fn guard(&self) -> Self::Guard;
+    /// Puts `obj` on the pile. `Some`: this call made the caller the owner of a round.
+    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;
+    /// Runs a round the caller owns, and reports what it freed to the trigger.
+    fn run_round(&self, round: Round);
+    /// For `cleanup`: own a round right now, whatever the count (None: nothing counted).
+    fn take_round_now(&self) -> Option<Round>;
+    /// For `cleanup`: rounds owned and not finished, on any thread.
+    fn rounds_in_progress(&self) -> usize;
+}
+
+// domain.rs
+impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
+    pub fn new(scheme: R) -> Self;                       // rounds run inline
+    pub fn with_offload(scheme: R) -> Self;              // spawns the executor (holds a Weak)
+    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T);   // + dispatch: defer / offload / inline
+    pub fn cleanup(&self);
+}
+impl Domain<Leak> { pub fn global() -> &'static Domain<Leak>; }
+
+// flatten.rs — per thread
+pub(crate) fn in_round() -> bool;
+pub(crate) fn defer(job: Box<dyn FnOnce()>);
+pub(crate) fn run_flattened(f: impl FnOnce());   // the outer round, then every deferred one
+
+// executor.rs
+pub(crate) struct Executor { /* Sender<Round>, JoinHandle, backlog counter */ }
+impl Executor {
+    pub(crate) fn spawn<R: Reclaimer + Send + Sync + 'static>(scheme: Weak<…R…>) -> Self;
+    pub(crate) fn send(&self, round: Round);     // backlog + 1; warn above 10
+}
+impl Drop for Executor { /* close the channel; join unless on the executor thread */ }
+```

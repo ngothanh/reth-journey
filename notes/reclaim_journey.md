@@ -896,3 +896,73 @@ Moved out: thread-exit hand-back → C6 (its only user). Left open for C5: what 
 stores and how it keeps the registry alive (`Reclaimer::guard(&self)` has no `Arc`); the
 scan missing a record pushed after it loaded `head` (folly's `hcount_` argument); list vs
 grow-only array, decided by the scan bench.
+
+## Session 2026-11-11 — C4 starts
+
+## 30. Where does the count live?
+
+**First answer** — the teacher's C4 map put the count and the due time in `Domain`'s
+`Inner`, following the ladder's old C4 row ("`Domain<R>` owns the registry + retired list
++ reclamation threshold").
+
+**What killed it** — the learner: "the scheme knows when it should start cleaning, not the
+outside thread". The threshold uses the scheme's own record count, and epoch may not want
+a count at all (crossbeam collects every 128 pins). The ladder's own decision already said
+the C4 pieces are "a library of components the implementors assemble differently", and
+the model notes already had `Domain` passing `retire` on to the scheme; only the map and
+one ladder row had drifted.
+
+**Decided** — a `Trigger` component (count + due time) that the scheme embeds, like the
+pile; `Domain` stays a thin handle. Three rules: `after_round` adds `taken − freed` (may be
+negative); a count-triggered round moves the due time; the time owner takes the count
+with `swap(0)`. Why a count at all: a lock-free list cannot report its length without a
+walk.
+
+**Cost** — +1 h in L29 for a bench. One shared count with a `fetch_add` per retire brings
+back Part 8's one-head cost (predicted ≈ 125 ns per object at 8 threads; ≈ 7 ns per chain
+of 20; ≈ 3 ns per batch of 64). Built per call first; the bench decides about batching.
+Also a lesson for the teacher: a map is checked against the decisions already recorded,
+not only against the ladder's table.
+
+## 31. When does a round run? (L26)
+
+**First answers** — threshold × 100 ns as the scan cost (the scan reads *records*, not
+retired objects; the two lists and their counts were not yet separate in the learner's
+model). "I do not know how it can be negative." "One" clock read per 1,000 retires (it is
+999: every retire that does not fire the count trigger).
+
+**What killed them** — one picture with both lists and their counts; the negative-count
+trace, worked through, then a sibling with two threads (−2, back to 0); the code path
+followed retire by retire.
+
+**Decided** — `notes/reclaim_model.md` §11: threshold `max(1000, 2 × records)` (a round
+frees at least `records` objects, so scan cost per freed object ≤ ≈ 100 ns); one
+compare-exchange owns a round; signed count; time trigger owned by a compare-exchange on
+`due`, count taken with `swap(0)`; count checked before the clock.
+
+**Teacher's wrong turns** — said a round with threshold 20,000 "has 20,000 nodes"; the
+learner rejected it ("nothing guarantees that"), and the precise version (at least
+threshold taken, at most `records` protected, so at least `records` freed) turned out to
+be the real reason for `2 ×`. Also once said a plan edit was made before making it.
+
+**Cost** — none in hours; L26 stayed within its 2.5 h. Two measurements are now owed:
+the shared count (L29) and the clock read (L30).
+
+## 32. Who pays for a round? (L27)
+
+**First answers** — offload costs the owner "the pop fee and the check" (it also pays the
+send, and a wake if the executor sleeps); the flattener is per thread "so nothing is freed
+twice" (ownership was already settled by the trigger; the flag answers "am I, this
+thread, inside a round?"); the executor needs no flattener (it does — its rounds call
+`reclaim` too); `cleanup()` should watch "a global flag" (two rounds can run at once, so a
+counter); teardown is safe "because dropping the scheme drops the guards" (reversed: the
+guards' `Arc`s keep the scheme alive until they are gone).
+
+**Decided** — §12. Plus one decision found while writing the signatures: the
+inline/offload/defer dispatch moves to `Domain`, the only holder of the `Arc` that the
+executor's `Weak` and a deferred round need; the scheme keeps "when" (the `Trigger`) and
+"what" (the round), and `retire` returns an `Option<Round>` token. `cleanup()`'s counter
+counts rounds from ownership to report, which also covers queued and deferred rounds.
+
+**Cost** — none in hours. The learner chose to implement L28–L34 in one go from a full
+sketch (`plan/reclaim_c4_sketch.md`).
