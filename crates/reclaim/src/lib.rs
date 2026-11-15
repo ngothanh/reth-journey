@@ -108,4 +108,29 @@ pub mod bench_internals {
             self.0.take_all()
         }
     }
+
+    /// The trigger, wrapped for the benches. A round is ended the moment it is won, as
+    /// if it freed everything it took, so a bench measures the count, not rounds.
+    pub struct Trigger(crate::trigger::Trigger);
+
+    impl Trigger {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Trigger(crate::trigger::Trigger::new(crate::trigger::PERIOD_NS))
+        }
+
+        #[inline]
+        pub fn on_retire(&self, num: isize, now: impl FnOnce() -> u64) {
+            if let Some(round) = self.0.on_retire(num, crate::trigger::THRESHOLD_FLOOR, now) {
+                let taken = round.taken();
+                self.0.end_round(round, taken);
+            }
+        }
+    }
+
+    /// The real clock the schemes pass to the trigger.
+    #[inline]
+    pub fn now_ns() -> u64 {
+        crate::clock::now_ns()
+    }
 }
