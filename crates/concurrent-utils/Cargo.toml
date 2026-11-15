@@ -8,6 +8,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+atomic-wait = "1.1.0"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.2"
 
 [lints]
 workspace = true

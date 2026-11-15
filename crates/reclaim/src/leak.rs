@@ -1,3 +1,4 @@
+use crate::trigger::Round;
 use crate::{Guard, Reclaimer, Retirable, Root};
 
 pub struct Leak {}
@@ -31,6 +32,16 @@ unsafe impl Reclaimer for Leak {
 
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) {
         let _ = obj;
+    }
+
+    fn run_round(&self, round: Round) {}
+
+    fn take_round_now(&self) -> Option<Round> {
+        None
+    }
+
+    fn rounds_in_progress(&self) -> usize {
+        0
     }
 }
 

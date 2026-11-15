@@ -976,3 +976,28 @@ impl Executor {
 }
 impl Drop for Executor { /* close the channel; join unless on the executor thread */ }
 ```
+
+**Changed 2026-11-15 — the application chooses the executor** (folly's `set_executor`).
+`reclaim` cannot use a channel from `concurrent` (that crate depends on `reclaim`), so
+instead of owning one, `Domain` takes any executor. `reclaim` ships a thread +
+`std::sync::mpsc` one until the bounded channel in `concurrent-utils` replaces its channel.
+
+```rust
+// executor.rs
+/// Runs offloaded rounds. Running one inline is allowed: it is the same as no offload.
+pub trait Executor: Send + Sync + 'static {
+    fn execute(&self, round: OffloadedRound);
+}
+
+/// One owned round, type-erased so that `dyn Executor` works for every scheme. Not `Clone`:
+/// a round runs once. Holds a `Weak` to the scheme (§12, teardown).
+pub struct OffloadedRound { /* Box<dyn FnOnce() + Send> */ }
+impl OffloadedRound { pub fn run(self); }   // runs under the flattener; backlog − 1 when done
+
+pub struct ThreadExecutor { /* std::sync::mpsc::Sender, JoinHandle */ }   // built in
+impl ThreadExecutor { pub fn spawn() -> Self; }
+impl Executor for ThreadExecutor { /* send; the thread calls run() */ }
+
+// domain.rs
+pub fn with_offload(scheme: R, executor: impl Executor) -> Self;  // backlog counter lives here
+```

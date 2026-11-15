@@ -420,6 +420,10 @@ dependencies = [
 [[package]]
 name = "concurrent-utils"
 version = "0.1.0"
+dependencies = [
+ "atomic-wait",
+ "loom",
+]
 
 [[package]]
 name = "const_format"

@@ -10,6 +10,9 @@ mod sync;
 #[cfg(test)]
 mod test_support;
 mod registry;
+mod trigger;
+mod clock;
+mod executor;
 
 pub use domain::*;
 pub use guard::*;

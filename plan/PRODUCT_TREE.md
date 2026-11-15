@@ -484,7 +484,9 @@ The workspace was pruned to exactly what §3/§4 consume — learning-only artif
 |---|---|---|
 | `eth-primitives` | 0 | `B256`/`U256`/`Address`/`FixedBytes`/`Bytes`/`BytesMut`/`Sealed`/`keccak256`/`b256!`/`address!` |
 | `eth-rlp` | 0 | `Encodable`/`Decodable`/`Header` — hand-written, no derive |
-| `concurrent` | 1 | `CachePadded`, `Backoff`, `AtomicCell`, `Pod`, `Parker`, `Mutex`, `RwLock`, `Condvar`, `OnceFlag`, `Arc`, `Channel` |
+| `concurrent-utils` | 1 (bottom) | `CachePadded`, `Backoff`, `Parker`, `MpmcRing` (bounded) — and, planned, `EventCount` and the bounded channel |
+| `reclaim` | 1 | `Retirable`, `Reclaimer`, `Guard`, `Domain`, `Root`, `Leak`, the pile, the registry (C1–C3) |
+| `concurrent` | 1 | `AtomicCell`, `Pod`, `Mutex`, `RwLock`, `Condvar`, `OnceFlag`, `Arc`, `Channel` (one-shot), SegQueue; re-exports `Parker` and `MpmcRing` |
 | `bufpool` | 1 | `Page`, `PageBox`, `PageAllocator`, `LruEviction`, `ShardedCache`, `Account`, `StateCache` (was `eth-storage-cache`) |
 | `backpressure` | 1 | `BackpressureStrategy`, `BoundedBuffer` (was `eth-network-codec`) |
 
@@ -515,6 +517,20 @@ progression, `SimpleEncode`, and the Pin examples. `cargo test --workspace --all
   window. **Blocks `channel + select` and the MPMC ring's N-consumer blocking story (W011 R4/D5
   specs Parker, which only answers 1 consumer).**
 - channel + select, skiplist
+- **Crate layout (2026-11-15), crossbeam's shape.** Dependencies point one way:
+  `concurrent-utils` ← `reclaim` ← `concurrent`. Anything that needs no reclamation lives in
+  `concurrent-utils`, so `reclaim` can use it; anything built on a reclaim scheme lives in
+  `concurrent`. (crossbeam: `crossbeam-queue` and `crossbeam-channel` depend on
+  `crossbeam-utils` only, and `crossbeam-epoch` keeps its own private queue.) Work items:
+  1. ✅ 2026-11-15 **Moved `Parker` and the bounded MPMC ring** from `concurrent` to `concurrent-utils`
+     (neither uses `reclaim`; `concurrent` re-exports them, so no user changed).
+  2. **Build `EventCount` and the bounded channel** (Vyukov ring + `EventCount`, blocking
+     `send`/`recv`) **in `concurrent-utils`.** The unbounded channel (on SegQueue) and `select`
+     stay in `concurrent`.
+  3. **Swap `reclaim`'s `ThreadExecutor`** from `std::sync::mpsc` to that bounded channel; a full
+     channel runs the round inline (`plan/reclaim_c4.md`, "Decided outside a lesson"). `reclaim`
+     also takes any `Executor` from the application, folly-style, so a channel from `concurrent`
+     can still be plugged in from above.
 - Corrections to shipped code, from `notes/folly_gap_analysis.md`: `CachePadded` must use the
   *destructive* interference size (128 on x86 — adjacent line PAIRS interfere under RMW) and expose a
   second *constructive* constant for fields meant to share a line; `Backoff` must budget spin in

@@ -14,8 +14,8 @@
 | Map | L25 | the map retold | 0.5 h |
 | Model | L26–L27 | `notes/reclaim_model.md` §11, every C4 signature | 4 h |
 | Core | L28 | the `Trigger` component; a test scheme that embeds it and frees on every round | 1 h |
-| Behaviour | L29–L34 | count trigger + its bench, time trigger, flattener, offload, `cleanup`, teardown + `global` + warnings | 14.5 h |
-| | | **total** | **20 h** |
+| Behaviour | L29–L34 | count trigger + its bench, time trigger, flattener, offload, `cleanup`, teardown + `global` + warnings | 15 h |
+| | | **total** | **20.5 h** |
 
 ---
 
@@ -124,10 +124,10 @@ is the one piece of that axis C4 carries.
 | L29 | Behaviour | count trigger + owner (loom: exactly one owner); signed count test; **bench**: count per object vs per chain at 8 threads, predictions first | 3 h |
 | L30 | Behaviour | time trigger (a slow retirer is still freed) | 1.5 h |
 | L31 | Behaviour | flattener (nested retire overflows the stack without it, passes with it) | 2 h |
-| L32 | Behaviour | offload executor (same frees, different thread pays; backlog warning) | 3 h |
+| L32 | Behaviour | `Executor` trait + `ThreadExecutor` (same frees, different thread pays; backlog warning) | 3.5 h |
 | L33 | Behaviour | `cleanup()` with in-progress rounds counted | 2.5 h |
 | L34 | Behaviour | teardown, `global()`, list-too-large warning; journal | 2.5 h |
-| | | **total** | **20 h** |
+| | | **total** | **20.5 h** |
 
 ### L25 — The map  ✅ 2026-11-11
 - **Output**: the eight steps retold. Corrected: the count and the due time are two
@@ -154,6 +154,30 @@ is the one piece of that axis C4 carries.
   trigger signature
 - **Gate**: you can say why the count is signed, with the trace that needs it
 - **Est**: 2.5 h
+
+# Decided outside a lesson (2026-11-15): where offloaded rounds run, and whose channel
+
+No channel of our own exists yet (`concurrent` has a one-shot cell, the bounded MPMC ring
+and SegQueue, none with a blocking receive), and `reclaim` cannot use anything from
+`concurrent`: `concurrent` depends on `reclaim`, so that would be a cycle. crossbeam never
+meets this cycle (its queue and channel crates depend on `crossbeam-utils` only, and
+`crossbeam-epoch` keeps its own private queue); folly breaks it by injection
+(`hazptr_domain::set_executor`). Both are adopted:
+
+- **B — the application chooses the executor (folly).** `reclaim` defines a public
+  `Executor` trait: "run this offloaded round on some thread". `Domain::new` runs rounds
+  inline; `Domain::with_offload(scheme, executor)` takes any `Executor`. `reclaim` ships one,
+  `ThreadExecutor`: a thread plus a `std::sync::mpsc` channel. The backlog counter and its
+  warning move from the executor into `Domain`, so they work for any executor. Signatures:
+  `notes/reclaim_model.md` §12, "Changed 2026-11-15". Built in **L32** (+0.5 h: 3 → 3.5 h).
+- **A — what needs no reclamation moves down (crossbeam-utils).** `Parker`, the bounded
+  MPMC ring, and the planned `EventCount` and bounded channel live in `concurrent-utils`,
+  below `reclaim`. Plan: `PRODUCT_TREE.md` §9, "Crate layout (2026-11-15)".
+- **The swap, a follow-up after the bounded channel exists:** `ThreadExecutor` replaces
+  `std::sync::mpsc` with the bounded channel from `concurrent-utils`. A full channel
+  falls back to an inline round instead of waiting. Acceptance: C4's offload tests pass
+  unchanged, plus a test that a full channel runs the round inline. An unbounded channel
+  on SegQueue needs `reclaim` and can never be this channel.
 
 # Decided in L26 (2026-11-11)
 

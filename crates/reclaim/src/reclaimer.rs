@@ -1,3 +1,4 @@
+use crate::trigger::Round;
 use crate::Guard;
 use crate::Retirable;
 
@@ -143,4 +144,10 @@ pub unsafe trait Reclaimer {
     /// - `obj` is handed to `retire` only once;
     /// - the caller does not use `obj` after this call.
     unsafe fn retire<T: Retirable>(&self, obj: *mut T);
+
+    fn run_round(&self, round: Round);
+
+    fn take_round_now(&self) -> Option<Round>;
+
+    fn rounds_in_progress(&self) -> usize;
 }

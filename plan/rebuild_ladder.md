@@ -17,12 +17,12 @@
 | 1 | W003·Fri | rate_limit: TokenBucket Future + RateLimitedStream<br>`eth-network-codec/src/rate_limit.rs` | CORE | W010 | W012 | W023 |  | RETRO; 2-field !Unpin pin-projection |
 | 2 | W004·Sat | AtomicCell<T> (+Pod hardening)<br>`concurrent/src/atomic_cell.rs` | APEX | W007 | W013 | W023 | W034 | RETRO; transmute fast-path + spinlock fallback |
 | 3 | W004·Thu | BytesMut growable + freeze<br>`eth-primitives/src/bytes_mut.rs` | CORE | W012 | W013 | W028 |  | RETRO; feeds W005 Bytes |
-| 4 | W004·Thu | Parker / Unparker (lost-wakeup-safe)<br>`concurrent/src/parker.rs` | APEX | W008 | W014 | W023 | W035 | RETRO; the 'parker' primitive |
+| 4 | W004·Thu | Parker / Unparker (lost-wakeup-safe)<br>`concurrent-utils/src/parker.rs` (moved 2026-11-15) | APEX | W008 | W014 | W023 | W035 | RETRO; the 'parker' primitive |
 | 5 | W004·Tue | ChainHead SeqLock<br>`eth-chain-state/src/chain_head.rs` | APEX | W009 | W015 | W024 | W035 | RETRO |
 | 6 | W005·Fri | Bytes zero-copy vtable redesign<br>`eth-primitives/src/bytes.rs` | APEX | W011 | W016 | W027 | W035 | RETRO (already built) |
 | 7 | W011·Thu | Sharded credit flow-control<br>`concurrent/src/credit_flow.rs` | APEX | W017 | W024 | W029 | W041 |  |
-| 8 | W011·Tue | Vyukov MPMC bounded channel<br>`concurrent/src/channel/bounded.rs` | APEX | W018 | W027 | W030 | W041 |  |
-| 9 | W012·Tue | Claim-mode SP/MP ring split<br>`concurrent/src/channel/bounded.rs` | APEX | W019 | W028 | W031 | W042 | extends MPMC; distinct (asm CAS-elision + PhantomData variance) |
+| 8 | W011·Tue | Vyukov MPMC bounded channel<br>`concurrent-utils/src/channel/bounded.rs` | APEX | W018 | W027 | W030 | W041 |  |
+| 9 | W012·Tue | Claim-mode SP/MP ring split<br>`concurrent-utils/src/channel/bounded.rs` | APEX | W019 | W028 | W031 | W042 | extends MPMC; distinct (asm CAS-elision + PhantomData variance) |
 | 10 | W013·Mon | Signed-int RwLock (+writer-fairness)<br>`concurrent/src/rwlock.rs` | APEX | W020 | W029 | W032 | W042 | folds W013-Wed fairness ext |
 | 11 | W014·Fri | Pin-count CAS-to-sentinel eviction<br>`bufpool/src/pin.rs` | APEX | W021 | W030 | W033 | W049 |  |
 | 12 | W014·Mon | Hazard-pointer Treiber stack<br>`concurrent/src/treiber.rs (+hazard.rs)` | APEX | W022 | W031 | W034 | W049 |  |
