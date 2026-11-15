@@ -967,6 +967,9 @@ impl Domain<Leak> { pub fn global() -> &'static Domain<Leak>; }
 pub(crate) fn in_round() -> bool;
 pub(crate) fn defer(job: Box<dyn FnOnce()>);
 pub(crate) fn run_flattened(f: impl FnOnce());   // the outer round, then every deferred one
+// Changed 2026-11-15: one entry point instead of the three above —
+// pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>);   (in_round, defer become private)
+// A caller that forgot `in_round()` would nest rounds again; now the check can't be skipped.
 
 // executor.rs
 pub(crate) struct Executor { /* Sender<Round>, JoinHandle, backlog counter */ }

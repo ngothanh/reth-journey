@@ -167,22 +167,21 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     }
 
     fn dispatch(&self, round: Round) {
-        // 1. flatten::in_round()  → defer(Box::new(move || inner.run(round)))   (inner: Arc clone)
-        // 2. executor is Some     → executor.send(round)
-        // 3. otherwise            → self.inner.run(round)                       (inline)
-        //    the order matters: 1 before 2, or the executor can send to itself
+        // L33: if an executor exists → backlog + 1; executor.execute(OffloadedRound)
+        // else                      → flatten::run_or_defer(Box::new(move || scheme.run_round(round)))
+        //                              (L28 calls scheme.run_round(round) directly; L32 wraps it)
+        // (the job captures an Arc clone of `inner`: a deferred job outlives this call)
     }
 
     /// Returns when everything reclaimable at the call is freed.
     pub fn cleanup(&self) {
-        // if let Some(r) = scheme.take_round_now() { inner.run(r) }    — inline, even with offload
+        // if let Some(r) = scheme.take_round_now() { flatten::run_or_defer(..r..) }  — inline, even with offload
         // while scheme.rounds_in_progress() > 0 { thread::yield_now() }
     }
 }
 
-impl<R: Reclaimer> Inner<R> {
-    fn run(&self, round: Round) { flatten::run_flattened(|| self.scheme.run_round(round)) }
-}
+// (changed 2026-11-15: no `Inner::run` helper; every inline round goes through
+//  flatten::run_or_defer, including the one `cleanup` owns)
 
 impl Domain<Leak> {
     pub fn global() -> &'static Domain<Leak>;   // static OnceLock; the per-scheme pattern
@@ -192,22 +191,25 @@ impl Domain<Leak> {
 ## 8. `flatten.rs` — a round inside a round runs after it
 
 ```rust
-thread_local! {                                  // loom's under cfg(loom)
-    static IN_ROUND: Cell<bool> = const { Cell::new(false) };
-    static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
-}
+// ═══════════════════════════════════════════════════════════ flatten.rs  (L32)
+thread_local! { IN_ROUND: Cell<bool>;  DEFERRED: RefCell<VecDeque<Box<dyn FnOnce()>>> }
+// (loom's thread_local! under cfg(loom))
 
-pub(crate) fn in_round() -> bool;
-pub(crate) fn defer(job: Box<dyn FnOnce()>);
+/// The only way in. Runs `job` as a round on this thread. If this thread is already
+/// inside a round, `job` is queued and run after it; otherwise this thread becomes the
+/// outer loop: run `job`, then pop and run queued jobs until the queue is empty.
+/// The caller never checks anything — it cannot use this the wrong way.
+pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>);
 
-/// Runs `f` as the outermost round on this thread, then every round deferred meanwhile.
-pub(crate) fn run_flattened(f: impl FnOnce()) {
-    // IN_ROUND = true (a guard struct resets it on unwind)
-    // f()
-    // loop { pop ONE job (release the RefCell borrow first!), run it; stop when empty }
-    // IN_ROUND = false
-}
+// private: fn in_round() -> bool;   fn defer(job);
+// rules inside run_or_defer:
+//   - the flag is cleared even if a job panics (a guard struct with Drop)
+//   - never hold DEFERRED.borrow_mut() while a job runs: the job may call run_or_defer
 ```
+
+*Changed 2026-11-15: three public functions (`in_round`, `defer`, `run_flattened`) became
+one entry point, `run_or_defer` — see `plan/reclaim_c4.md`, "Changed (2026-11-15): the
+flattener has one entry point".*
 
 ## 9. `executor.rs` — offload (§12)
 

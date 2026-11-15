@@ -13,6 +13,7 @@ mod registry;
 mod trigger;
 mod clock;
 mod executor;
+mod flatten;
 
 pub use domain::*;
 pub use guard::*;
