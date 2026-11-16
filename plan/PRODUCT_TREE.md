@@ -54,8 +54,13 @@ Each root is a complete system with **one acceptance test that cannot be faked**
 | **P3** | `eth-node` | Execution client: devp2p + staged sync + txpool + Engine API | Sync from a checkpoint and **stay at the mainnet tip** without falling behind | sync → async, standalone → networked |
 | **P4** | `matching-engine` | Single-node CLOB, HFT-grade | Sustained N msg/s at a **p99 tick-to-trade under a declared budget**, zero allocation in the apply loop | slow → fast |
 | **P5** | `perp-dex-core` | Replicated multi-node perp DEX | **Cluster VOPR** + Byzantine scenario suite pass; every replica replays to bit-identical state | single node → cluster + consensus |
+| **P6** | `llm-serve` | LLM serving stack: inference engine + KV-cache management + cache-aware routing *(added 2026-11-16; grows out of §10's `inference-engine`)* | Serve a real open-weights 1–3B model under a multi-tenant trace: **outputs token-identical to a reference implementation**, at a declared **p99 time-to-first-token and tokens/s**, with a measured prefix-cache hit rate | one request → batched → cached → disaggregated |
 
 Those five axes are exactly the five you named — and they **do not overlap**.
+
+> **P6 is the sixth root, added 2026-11-16** when the plan was diffed against the 65-product research
+> map (§11). It is not a new substrate: almost every crate in it is built on one that P1–P5 already
+> own. §10's gates still decide whether its first sitting competes for hours.
 
 ---
 
@@ -112,6 +117,19 @@ Every step ends at a concrete, **measurable wall**. That wall is the reason the 
 | v0.5 | WAL + deterministic replay (single PRNG seed, integer-only money math) | It comes back up, but it is still a single point of failure |
 | v1 | **VSR** replication N=3 + state transfer + reconfiguration + **VOPR** fault injection | Survives crashes, does not survive a replica that lies |
 | v1.5 | **BFT** (pipelined HotStuff / Jolteon) N=4 f=1 + Byzantine scenario suite + model checking | — |
+
+### P6 — `llm-serve` *(added 2026-11-16)*
+
+| Step | What you build | The wall |
+|---|---|---|
+| v0 | `tokenizer-bpe` + `tensor-core` forward pass, one request, CPU, KV-cache as one contiguous buffer per sequence | Correct, but one request owns the machine and every sequence reserves max-length memory |
+| v0.5 | `kv-paged` (PagedAttention block table on `bufpool`) + `serve-sched` (continuous batching, preemption) — **this is §10's `inference-engine` v0.5** | Batched, but identical prompt prefixes are recomputed for every request |
+| v1 | `prefix-cache` (radix tree over token prefixes, on `radix`) + `kv-tier` (GPU → RAM → SSD → remote) + `gpu-backend` | One node is the ceiling; the cache dies with the process |
+| v1.5 | `kv-transfer` (prefill/decode disaggregation, on `transport-rdma`) + `route-kv-aware` (cache-aware routing across nodes) | — |
+
+> **P6 is built in two sittings, like P4.** v0–v0.5 is the §10 artifact and stays governed by §10's
+> gates and conflict rule. v1–v1.5 wait for `radix`, `cache-tiered`, `blockio-direct` and
+> `transport-rdma`, so they run **after P5**.
 
 ---
 
@@ -191,6 +209,33 @@ Legend: **✍️ hand-written** · **📦 borrowed crate** · **🧪 scaffold, l
    └─────────────────────────────────────────────────────────────────────┘
 ```
 
+### Extension overlay (added 2026-11-16)
+
+The diagram above is the committed tree as of 2026-10. The 2026-11-16 diff against the research map
+adds the crates below; each is listed at the layer it joins rather than redrawn into the art. Full
+table with techniques, reference products and hours: §11.
+
+```
+P6 llm-serve ✍️          tensor-core · tokenizer-bpe · kv-paged · serve-sched · prefix-cache ·
+                         kv-tier · kv-transfer · route-kv-aware · gpu-backend · cluster-sched
+P5 perp-dex-core         + merkle-jmt ✍️ · consensus-dag ✍️ · replication-chain ✍️
+                         + consensus-vsr: Raft profile · consensus-bft: Tendermint profile
+                         + query-columnar ✍️ (was in §6, missing from this tree)
+P4 matching-engine       + wire-sbe ✍️ · feed-handler ✍️ · backtest-sim ✍️
+HFT / RUNTIME SUBSTRATE  + netstack-user ✍️ · transport-rdma ✍️ · blockio-direct ✍️
+                         + runtime-thread-per-core: io_uring executor, submit_to, I/O scheduler
+                         + marketdata-kernelbypass: XDP steering (📦 aya), UMEM
+P3 eth-node              + p2p: QUIC (📦 quinn), erasure-coded propagation
+P2 exec-vm               + access-list scheduler · evm-jit ✍️ (📦 cranelift)
+P1 ethdb                 + cache-tiered ✍️ · async raw-device trie engine
+                         + lsm-core: WiscKey, compaction scheduling, ribbon filter
+standalone, after P5     kv-range ✍️ (the old mini-db) · vector-index ✍️ (the old vector-db)
+LAYER 1                  + radix ✍️ (ART) · sim ✍️ (promoted from P5's sim-storage)
+                         + concurrent: Chase-Lev deque, concurrent hash map
+                         + time: hierarchical timing wheel
+                         + bufpool: S3-FIFO / W-TinyLFU / CLOCK, hugepage + NUMA mempool
+```
+
 ---
 
 ## 4. The reuse matrix — why the tree is the thing that matters
@@ -240,6 +285,10 @@ the reason the storage engine comes before the venue, and not the other way roun
 | `jsonrpsee`, `jwt` | P3 Engine API | Transport plumbing |
 | `stateright` | P5 model checking | A verification tool, not a system |
 | `alloy-*` | tests only | Used as a **differential oracle** in tests, never linked into the hot path |
+| `aya` | `marketdata-kernelbypass` (§11) | eBPF loader and bindings — plumbing, not design |
+| `quinn` | `p2p` (§11) | QUIC is a spec; the design work is in what rides on it |
+| `cranelift` | `evm-jit` (§11) | A code generator is its own multi-year product; the EVM-specific lowering is the part worth writing |
+| GGUF / safetensors loader | P6 `tensor-core` (§11) | File formats — spec work |
 
 **Deleted, not to be rebuilt:** proc-macro derives, anything serde/ser-de, and pure-format codec
 layers. They served their purpose; see §9.
@@ -300,6 +349,41 @@ bug in the plan.
 | Monotonic / Lamport / HLC clocks, rdtsc | `time` | W006 |
 | Async, `Pin`, `Future` state machines, backpressure | P3 node I/O; `backpressure` | W003, W011 |
 | Type-state, variance, phantom lifetimes, guard types | `concurrent` guards, P1 cursor lifetimes | W004, W011 |
+| Chase-Lev work-stealing deque; concurrent hash map | `concurrent` → P1 v2 thread pool, P3 txpool, `kv-paged` | NEW — 2026-11 map |
+| Hierarchical timing wheel | `time` → runtime, `messaging-aeron` NAK, consensus timeouts, P4 GTD | W58 (fell out of the tree) |
+| Adaptive Radix Tree, optimistic lock coupling | `radix` → P4 order-id index, `query-columnar`, `prefix-cache` | NEW — 2026-11 map |
+| Deterministic simulation: one seed, simulated clock / network / disk, fault injection | `sim` (Layer 1) → P1 crash tests, `messaging-aeron`, `consensus-*`, `kv-range`, `cluster-sched` | W88, W108 — promoted from `sim-storage` |
+| Eviction beyond LRU-K: S3-FIFO, W-TinyLFU, CLOCK; hugepage + NUMA mempool | `bufpool` | NEW — 2026-11 map |
+| io_uring-backed executor, cross-shard `submit_to`, I/O priority classes | `runtime-thread-per-core` | NEW — 2026-11 map |
+| XDP/eBPF packet steering, UMEM management, poll-mode driver model | `marketdata-kernelbypass` | W85–90 extended |
+| User-space UDP/IP then TCP on AF_XDP | `netstack-user` | NEW — 2026-11 map |
+| RDMA verbs, RC queue pairs, memory registration, one-sided ops (on soft-RoCE) | `transport-rdma` → `kv-transfer`, `replication-chain` | NEW — 2026-11 map |
+| O_DIRECT + registered buffers, NVMe passthrough, SPDK-style polling | `blockio-direct` → `wal`, `lsm-core`, `cache-tiered`, `kv-tier` | NEW — 2026-11 map |
+| SBE flyweight codec, ITCH / FIX parsing *(§0: spec work — write once and stop)* | `wire-sbe` | archived plan (fell out of the tree) |
+| L3 book building from a feed, A/B line arbitration, gap recovery + snapshot | `feed-handler` → P4 benches, `backtest-sim` | NEW — 2026-11 map |
+| Event-driven backtest, queue-position and latency models | `backtest-sim` (P4 as the simulated venue, on `sim`) | NEW — 2026-11 map |
+| Time-partitioned columnar store, out-of-order ingest, morsel-driven parallelism, column compression | `query-columnar` | W84/110 extended |
+| WiscKey key-value separation, compaction scheduling + rate limiting, ribbon filter | `lsm-core`, `bloom` | NEW — 2026-11 map |
+| Hybrid DRAM + flash cache, admission policy | `cache-tiered` → `lsm-core` block cache, `kv-tier` | NEW — 2026-11 map |
+| Async trie directly on a raw device (alternative engine, benchmarked against the B+tree) | P1 `storage-engine` v2 | NEW — 2026-11 map |
+| Jellyfish Merkle Tree (versioned sparse Merkle) | `merkle-jmt` → P5 state commitment | NEW — 2026-11 map |
+| Range sharding: multi-group, split / merge, placement, distributed transactions | `kv-range` (on `consensus-vsr`, `lsm-core`, `txn`) | `mini-db` W95–100 (fell out of the tree) |
+| HNSW, Vamana / DiskANN on the pager, product quantization | `vector-index` | `vector-db` W101–104 (fell out of the tree) |
+| Raft: joint consensus, learners, read index, leases | `consensus-vsr` Raft profile — one replicated log, two protocols | `consensus-raft` (fell out of the tree) |
+| Chain replication (CRAQ) | `replication-chain` → `kv-tier` | NEW — 2026-11 map |
+| Tendermint-style round-based BFT, ABCI-style app boundary | `consensus-bft` profile | NEW — 2026-11 map |
+| DAG consensus: Narwhal mempool, Bullshark, Mysticeti | `consensus-dag` → P5 | NEW — 2026-11 map |
+| Declared-access-list parallel scheduler, measured against Block-STM | P2 v1.5 | NEW — 2026-11 map |
+| EVM bytecode → native code | `evm-jit` → P2 | NEW — 2026-11 map |
+| QUIC transport, erasure-coded block propagation | `p2p` → P3, P5 | NEW — 2026-11 map |
+| Tensor ops, SIMD matmul, quantized inference | `tensor-core` → P6 v0 | §10 |
+| PagedAttention: block table, ref-counting, copy-on-write | `kv-paged` (on `bufpool`) → P6 v0.5 | NEW — 2026-11 map |
+| Continuous batching, preemption, tenant fairness, chunked prefill | `serve-sched` (on `backpressure`, runtime) → P6 v0.5 | §10 |
+| Prefix reuse via a radix tree over tokens, ref-counted LRU | `prefix-cache` (on `radix`) → P6 v1 | NEW — 2026-11 map |
+| KV-cache tiering GPU → RAM → SSD → remote, KV compression and streaming | `kv-tier` (on `cache-tiered`, `blockio-direct`) → P6 v1 | NEW — 2026-11 map |
+| Zero-copy multi-NIC KV transfer, prefill / decode disaggregation | `kv-transfer` (on `transport-rdma`) → P6 v1.5 | NEW — 2026-11 map |
+| Cache-aware request routing with a load cost model | `route-kv-aware` (on `radix`) → P6 v1.5 | NEW — 2026-11 map |
+| Gang scheduling, hierarchical queues, fair share, preemption, bin-packing | `cluster-sched` (on `sim`) | NEW — 2026-11 map |
 
 The "From old plan" column points at `reference/WNNN.md` — that is where the depth treatment lives
 (mental model, contract, named pitfalls, paper drill, back-of-envelope cost model). Look it up when you
@@ -354,6 +438,12 @@ Why this order and not another:
 - **P3 immediately before P5, deliberately.** It is the one product nothing else depends on, so putting
   it last-but-one makes it the natural thing to cut or defer without disturbing anything downstream.
 - P5 last: it consumes P4 whole, plus P1's storage substrate, plus consensus.
+- **The 2026-11-16 extensions (§11) do not change this order.** Each one either rides an existing rung
+  (it is written when that rung opens) or queues behind P5. The one move that matters: `sim` comes
+  forward from P5 v1 to **before P1 v1**, so the storage engine's crash tests and `messaging-aeron`
+  are built against the simulator instead of waiting for it.
+- **P6** follows P4's pattern: v0–v0.5 is §10's `inference-engine` and is scheduled by §10's gates;
+  v1–v1.5 run after P5.
 
 ### The PR track — visibility as a byproduct, not a second job
 
@@ -460,6 +550,24 @@ sharded lists, the hashed guarded set, the fence interface and cohorts back in s
 (`plan/reclaim_ladder.md`, *What is ported, and what is not*); every row below it shifted by
 the same ~92 h and then by a further 55 h.
 
+### Extension crates (added 2026-11-16, detail in §11)
+
+| Group | Scope | Estimate |
+|---|---|---:|
+| Rides an existing rung (P1–P5) | `concurrent`/`time`/`bufpool` additions, `radix`, `sim`, runtime + kernel-bypass additions, `blockio-direct`, `wire-sbe`, `feed-handler`, `query-columnar`, `lsm-core` additions, raw-device trie, `merkle-jmt`, Raft and Tendermint profiles, access-list scheduler, `p2p` additions | **1260 h** |
+| Standalone, queued behind its product | `netstack-user`, `transport-rdma`, `backtest-sim`, `cache-tiered`, `kv-range`, `vector-index`, `replication-chain`, `consensus-dag`, `evm-jit` | **1520 h** |
+| P6 `llm-serve` | all four steps plus `cluster-sched` | **990 h** |
+| | **Extension total** | **≈3770 h** |
+
+Committed tree (≈4022 h) + extensions (≈3770 h) ≈ **7800 h**: ~7.5 years at 20 h/wk, ~5.0 at 30 h/wk,
+~3.7 at 40 h/wk.
+
+**These extension numbers are much softer than the table above.** They are per-crate guesses at the
+same 25–30 h/KLOC rate, made before any paper drill or acceptance test exists for them; the committed
+rows were re-estimated from ladders. Treat 3770 h as an order of magnitude. The standalone group is a
+backlog drawn from when its product is done, not a calendar commitment — only the first group moves
+the milestone table above, by roughly +1260 h spread across P1–P5.
+
 ### How much to trust this
 
 - **Firmest: P1 and P2.** The acceptance test is binary and external (a state root either matches or it
@@ -550,6 +658,10 @@ progression, `SimpleEncode`, and the Pin examples. `cargo test --workspace --all
 
 > **Placement note:** optional path, evaluated only after the committed tree above; competes for
 > artifact hours only in the M19–24 window per the conflict rule below.
+>
+> **2026-11-16:** `inference-engine` v0.5 is now P6 v0–v0.5 (§2). Everything below still governs that
+> first sitting. P6 v1–v1.5 (KV-cache tiering, transfer, routing) are scheduled after P5 and are
+> outside this section's gates.
 
 - Status: official hedge alongside Path E. Does NOT replace Path E as default.
   Evaluated at M24 gate with same rigor as Paths A–E.
@@ -600,3 +712,68 @@ progression, `SimpleEncode`, and the Pin examples. `cargo test --workspace --all
 **Path F targets (verify landscape at M22 — fast-moving):** inference
   providers (Together/Fireworks/Baseten-class), HFT firms' ML infra teams,
   labs. All open-source-friendly → post-Reth OSS non-negotiable holds.
+
+---
+
+## 11. Extension crates from the research map (added 2026-11-16)
+
+The plan was diffed against a 65-product map of the open-source systems where the field's papers
+actually land (kernel bypass, HFT, lock-free, storage, consensus, blockchain execution, LLM serving
+and KV-cache, GPU scheduling, vector search). 37 items came out. Law 1 holds for all of them: where a
+technique belongs to a crate that exists, it extends that crate; a new crate appears only where no
+owner existed.
+
+Status: **ext** = extends a crate already in §3 · **back** = was in the archived plan, fell out of the
+tree in the 2026-10 reorganisation · **§10** = named in Path F, never placed in the tree · **new**.
+
+| Layer | Crate | Status | Adds | Learn from | Built on / consumed by | Rung | h |
+|---|---|---|---|---|---|---|---:|
+| 1 | `concurrent` | ext | Chase-Lev deque; concurrent hash map | tokio, folly, libcds | P1 v2 thread pool, P3 txpool, `kv-paged` | before P1 v2 | 100 |
+| 1 | `time` | back | hierarchical timing wheel | tokio, agrona, folly | runtime, `messaging-aeron`, consensus, P4 GTD | with `time` | 40 |
+| 1 | `radix` | new | ART, optimistic lock coupling | exchange-core, DuckDB, SGLang | P4 order-id index, `query-columnar`, `prefix-cache` | P4 v1 | 100 |
+| 1 | `sim` | back | deterministic clock / net / disk, one seed, fault injection | FoundationDB, TigerBeetle | P1 crash tests, `messaging-aeron`, `consensus-*`, `kv-range`, `cluster-sched` | before P1 v1 | 80 |
+| 1 | `bufpool` | ext | S3-FIFO, W-TinyLFU, CLOCK; hugepage + NUMA mempool | CacheLib, RocksDB, DPDK | P1 v1.5, AF_XDP UMEM, `kv-paged` | P1 v1.5 | 60 |
+| runtime | `runtime-thread-per-core` | ext | io_uring executor, `submit_to`, I/O priority classes | Seastar, glommio, monoio | P4, P5, P6 | P4 v1 | 80 |
+| runtime | `marketdata-kernelbypass` | ext | XDP steering (📦 aya), UMEM, poll-mode model | xdp-tools, Cilium, DPDK, VPP | P4, `feed-handler` | P4 v1.5 | 40 |
+| runtime | `netstack-user` | new | UDP/IP/ARP then TCP in user space on AF_XDP | Onload, Seastar, Demikernel | `feed-handler`, `messaging-aeron`, P5 | after P4 v1.5 | 200 |
+| runtime | `transport-rdma` | new | verbs, RC QPs, memory registration, one-sided ops (soft-RoCE) | rdma-core, Mooncake, 3FS | `kv-transfer`, `replication-chain`, `messaging-aeron` | after P4 v1.5 | 120 |
+| runtime | `blockio-direct` | new | O_DIRECT + registered buffers, NVMe passthrough, polling | SPDK, liburing, TigerBeetle, Monad | `wal`, `lsm-core`, `cache-tiered`, `kv-tier` | P1 v1, with `wal` | 80 |
+| HFT | `wire-sbe` | back | SBE flyweight codec; ITCH / FIX parsers (§0: spec work, write once) | simple-binary-encoding, Aeron | P4, `feed-handler`, `messaging-aeron` | P4 v1 | 40 |
+| HFT | `feed-handler` | new | L3 book from ITCH, A/B arbitration, gap recovery + snapshot | NautilusTrader, hftbacktest, exchange-core | P4 benches, `backtest-sim` | P4 v1.5 | 80 |
+| HFT | `backtest-sim` | new | event-driven replay, queue-position and latency models | hftbacktest, NautilusTrader | P4 as the venue, on `sim` | after P4 v1.5 | 120 |
+| HFT | `query-columnar` | back | time partitioning, out-of-order ingest, morsel parallelism, column compression | QuestDB, DuckDB | P5 analytics, tick store for `backtest-sim` | P5 | 60 |
+| storage | `lsm-core` + `bloom` | ext | WiscKey, compaction scheduling + rate limiter, ribbon filter | RocksDB, Pebble, TigerBeetle | P5 venue store, `kv-range` | P5 v0.5 | 80 |
+| storage | `cache-tiered` | new | hybrid DRAM + flash cache, admission policy | CacheLib | `lsm-core` block cache, `kv-tier` | after P1 | 120 |
+| storage | P1 `storage-engine` | ext | async trie on a raw device, benchmarked against the B+tree | Monad, reth | P1 | P1 v2 | 60 |
+| storage | `merkle-jmt` | new | Jellyfish Merkle Tree | aptos-core | P5 state commitment; contrast with `eth-trie` | P5 v1.5 | 80 |
+| storage | `kv-range` | back | the old `mini-db`: multi-group ranges, split / merge, placement, distributed txns | TiKV, FoundationDB | on `consensus-vsr`, `lsm-core`, `txn` | after P5 | 300 |
+| storage | `vector-index` | back | the old `vector-db`: HNSW, Vamana / DiskANN on the pager, PQ | Faiss, DiskANN, hnswlib, Qdrant | P1 pager; retrieval for P6 | after P5 | 150 |
+| consensus | `consensus-vsr` | ext | Raft profile (the old `consensus-raft`, folded in): joint consensus, learners, read index, leases | etcd, TiKV, Aeron Cluster | P5, `kv-range` | P5 v1 | 80 |
+| consensus | `replication-chain` | new | CRAQ | 3FS | `kv-tier` | after P5 v1 | 60 |
+| consensus | `consensus-bft` | ext | Tendermint profile, ABCI-style app boundary | CometBFT, dYdX v4 | P5 | P5 v1.5 | 60 |
+| consensus | `consensus-dag` | new | Narwhal mempool, Bullshark, Mysticeti | Sui, aptos-core | P5 | after P5 v1.5 | 250 |
+| execution | `exec-vm` | ext | declared-access-list scheduler beside Block-STM | Agave, Firedancer | P2, P5 | P2 v1.5 | 60 |
+| execution | `evm-jit` | new | EVM bytecode → native (📦 cranelift) | Monad, revm | P2 | after P2 v1.5, lowest priority | 200 |
+| execution | `p2p` | ext | QUIC (📦 quinn), erasure-coded propagation | Agave, Firedancer | P3, P5 | P3 v0.5 | 80 |
+| P6 | `tensor-core` | §10 | tensor, SIMD matmul, quantized ops (📦 GGUF / safetensors loader) | llama.cpp, candle | P6 | P6 v0 | 200 |
+| P6 | `tokenizer-bpe` | §10 | BPE | llama.cpp, candle | P6 | P6 v0 | 40 |
+| P6 | `kv-paged` | new | PagedAttention: block table, ref-count, copy-on-write | vLLM | on `bufpool` | P6 v0.5 | 80 |
+| P6 | `serve-sched` | §10 | continuous batching, preemption, tenant fairness, chunked prefill | vLLM, SGLang, TensorRT-LLM, Triton server | on `backpressure`, runtime | P6 v0.5 | 100 |
+| P6 | `prefix-cache` | new | radix tree over token prefixes, ref-counted LRU | SGLang | on `radix`, `bufpool` eviction | P6 v1 | 60 |
+| P6 | `kv-tier` | new | GPU → RAM → SSD → remote tiers; KV compression and streaming | LMCache, Dynamo | on `cache-tiered`, `blockio-direct` | P6 v1 | 100 |
+| P6 | `gpu-backend` | new | CUDA backend over FFI + one fused attention kernel (§10: never port kernels wholesale — one, to understand it) | flash-attention, Triton | P6 | P6 v1 | 150 |
+| P6 | `kv-transfer` | new | zero-copy multi-NIC KV transfer, prefill / decode split | Mooncake, Dynamo | on `transport-rdma` | P6 v1.5 | 80 |
+| P6 | `route-kv-aware` | new | cache-aware router + load cost model | Dynamo, llm-d, AIBrix | on `radix` | P6 v1.5 | 80 |
+| P6 | `cluster-sched` | new | gang scheduling, hierarchical queues, fair share, preemption, bin-packing — in a simulator | KAI Scheduler, Kueue, Volcano, SkyPilot | on `sim` | after P6 | 100 |
+| | | | | | | **Total** | **3770** |
+
+**What P6 reuses from the committed tree** (the §4 matrix has no P6 column; this is it): `concurrent`,
+`time`, `bufpool`, `backpressure`, `runtime-thread-per-core`, `latency-lab`, plus the extension crates
+`radix`, `sim`, `cache-tiered`, `blockio-direct`, `transport-rdma`.
+
+**Considered and left out:** RCU / QSBR as a third `Reclaimer` — already declined on the merits in
+`plan/reclaim_ladder.md` (*RCU, specifically*), and nothing in the map changes that. GPU kernels beyond
+the single fused attention kernel — §10's language rule stands.
+
+Hours are rough; see the caveat in §8.
+
