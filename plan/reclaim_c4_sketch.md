@@ -1,96 +1,107 @@
-# C4 — the whole sketch (L28–L34), to implement in one go
+# C4 — the whole sketch (L28–L35)
 
-> Sketch, not code: signatures, structure, and what each body must do. Every ordering is
-> written `/* ? */` on purpose — the loom models and their negative controls decide them.
-> Every prediction is to be written in the bench's doc comment **before** the run.
-> Reasons for every choice: `notes/reclaim_model.md` §11 (when) and §12 (who pays).
+> Sketch, not code: signatures, structure, and what each body must do. ✅ = built and
+> tested. Orderings not yet chosen are written `/* ? */`: a loom model and its negative
+> control decide each one. Every bench prediction is written in the bench's doc comment
+> **before** the run. Reasons: `notes/reclaim_model.md` §11 (when) and §12 (who pays);
+> decisions D1–D8: `plan/reclaim_c4.md`, "Decided by the teacher (2026-11-26)".
+> *Rewritten 2026-11-26 against the code and D1–D8.*
+
+## Changelog — read this first
+
+**Rule (2026-11-26):** this sketch is frozen. It changes only when the learner says so.
+When code cannot match it, the teacher stops and asks before writing that code. Every
+change is one line here, newest first.
+
+| Date | What changed | Where | Who decided |
+|---|---|---|---|
+| 2026-11-26 | **Design pass, items 1–9** (all approved): `try_defer` hands back the value; each job records its own failure, re-raise only in `cleanup`; time and `take_now` rounds always run; `cleanup` inside a round panics; `try_with` fallbacks at thread exit (orphan pile); C5 guards hold an `Arc`; visibility fixes; `backlog_warnings`; `panic = "abort"` note | §4, §7–§10, tests, docs | learner approved all |
+| 2026-11-26 | `ThreadExecutor.ticks`: `Mutex<Vec<Weak<dyn Tick>>>` → `Arc<Mutex<…>>` (the thread and `add_tick` share it); `spawn` ticks on a deadline, not only on timeout | §9 | teacher proposed, learner approved |
+| 2026-11-26 | `OffloadedRound` holds `Box<dyn OffloadedJob>` (`run` / `abandon`) instead of `FnOnce(Run)` | §7, §9 | learner |
+| 2026-11-26 | D1–D8: panic handling, failure policy, `try_defer`, abandoned rounds, `Tick`, inline deadline, `ThreadPiles` + thread-exit hand-back | §3, §5–§10 | teacher, on request |
+| 2026-11-26 | Offload path: `run(self) -> ()`, job holds `Weak<Inner>`, backlog in `Inner`; register ticks after `Arc::new` | §7, §9 | learner (side questions), reviewed |
+| 2026-11-26 | `Inner.executor: Option<Arc<dyn Executor>>`; `with_offload(scheme)` + `with_executor(scheme, shared)` | §7, §9 | learner |
+| 2026-11-15 | Flattener: one entry point `run_or_defer`, returns `Vec<Failed>` | §8 | learner |
+| 2026-11-15 | Per-thread piles; count every 20 retires; deadline moved to the executor | §6, §10 | learner (after the L29 bench) |
 
 ## Order to build in
 
 | Step | Lesson | Files | Done when |
 |---|---|---|---|
-| 1 | L28 | `sync.rs`, `clock.rs`, `retire.rs` (`free_all → usize`), `trigger.rs` (types), `reclaimer.rs` (`Round` + trait), `leak.rs`, `test_support.rs` (`FreeAll`) | everything compiles; old tests green |
-| 2 | L29 | `trigger.rs` (count trigger), `domain.rs` (inline dispatch), bench | count tests + loom "one owner" + bench vs predictions |
-| 3 | L30 | `trigger.rs` (time trigger), bench | fake-clock tests + loom "count and time split" + clock bench |
-| 4 | L31 | `flatten.rs`, `domain.rs` (defer) | 10,000-deep chain on a 64 KB stack |
-| 5 | L32 | `executor.rs`, `domain.rs` (offload) | same drops, other thread; backlog warning; executor exits |
-| 6 | L33 | `domain.rs` (`cleanup`), `trigger.rs` (in-progress) | loom "cleanup sees a running round" |
-| 7 | L34 | `test_support.rs` (teardown in `Drop`), `domain.rs` (`global`), warnings | Miri leak-free teardown; same `global()` twice |
+| ✅ | L29 | `trigger.rs`, `clock.rs`, `benches/trigger.rs` | count + time tests, loom "one owner", bench recorded |
+| ✅ | L32 | `flatten.rs` | depth 1 on 10,000; FIFO; defer-more; panic recorded; inner call empty |
+| 1 | L28 | `trigger.rs` (time and `take_now` rounds always run — pass item 3), `retire.rs` (`free_all` panic-safe, D1), `reclaimer.rs` (`retire → Option<Round>`, `tick`, `abandon_round`), `leak.rs`, `test_support.rs` (`FreeAll`, one shared pile), `domain.rs` (`retire` runs the round inline) | 1,000 retires → 1,000 drops; 999 → 0; old tests green (one L29 test updated) |
+| 2 | L30 | `thread_piles.rs` (D7, D8); `FreeAll` switches to it | owner push vs round take (loom); an exited thread's pile taken and reused |
+| 3 | L31 | `Tick`, `ThreadExecutor`'s poll, `Inner: Tick` (D5); inline deadline (D6) | a slow retirer is freed within period + poll |
+| 4 | L33 | `executor.rs`, `domain.rs` (`with_offload`, `with_executor`, `dispatch`, `run_caught`, `record_failure`), `flatten` (`try_defer`, `assert_not_in_round`, `try_with` fallbacks) | same drops, other thread; backlog warning; abandoned round restores the count; failures charged to the right domain |
+| 5 | L34 | `domain.rs` (`cleanup`) | loom "cleanup sees a running round"; a stored failure re-raised |
+| 6 | L35 | the scheme's `Drop` (teardown), `Domain::global()`, warnings, journal | Miri leak-free teardown; same `global()` twice |
 
 ---
 
-## 1. `sync.rs` — two more atomics, and loom's `thread_local!`
+## 1. `sync.rs` ✅
 
 ```rust
-// add AtomicIsize and AtomicU64 to both the cfg(not(loom)) and cfg(loom) `use` lines.
-// flatten.rs needs loom's thread_local! under cfg(loom): loom runs model threads on one OS
-// thread, so std's thread_local would be shared by all of them.
+// AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering, UnsafeCell —
+// loom's under cfg(loom). flatten.rs imports loom::thread_local itself under cfg(loom).
 ```
 
-## 2. `clock.rs` — a monotonic clock in ns
+## 2. `clock.rs` ✅
 
 ```rust
-/// Nanoseconds since the first call, from `Instant` (monotonic). Real time; tests pass
-/// their own numbers to the `Trigger` instead of calling this.
+/// Nanoseconds since the first call, from `Instant` (monotonic). Tests pass their own
+/// numbers to the `Trigger` instead of calling this.
 pub(crate) fn now_ns() -> u64;      // OnceLock<Instant> for the start
 ```
 
-## 3. `retire.rs` — one small change
+## 3. `retire.rs` — `free_all` becomes panic-safe (L28, D1 level 1)
 
 ```rust
-pub(crate) unsafe fn free_all(link: *mut RetireLink) -> usize;   // returns how many it freed
+pub(crate) unsafe fn free_all(link: *mut RetireLink) -> (usize, Option<Box<dyn Any + Send>>);
+// every `reclaim` runs under catch_unwind; a panic does not stop the loop, so the rest of
+// the chain is never leaked. Returns how many it freed (the panicking object counts: its
+// state is unknown, it cannot be retried) and the first panic, if any.
 ```
 
-## 4. `trigger.rs` — when a round starts (§11)
+## 4. `trigger.rs` ✅ (L29)
 
 ```rust
 pub(crate) const THRESHOLD_FLOOR: isize = 1000;
 pub(crate) const PERIOD_NS: u64 = 2_000_000_000;
-pub(crate) const TOO_LARGE: isize = 100_000;           // warning, row 601
+pub(crate) const TOO_LARGE: isize = 100_000;            // warning, coverage row 601
 
-pub struct Round { taken: isize }                       // pub, fields private; not Clone
+pub struct Round { taken: isize }                        // fields private; not Clone; Send
+impl Round { pub(crate) fn taken(&self) -> isize; }
 
 pub(crate) struct Trigger {
-    count: CachePadded<AtomicIsize>,   // retired, not yet freed; SIGNED
-    due: CachePadded<AtomicU64>,       // a round runs once now ≥ due
-    owned: CachePadded<AtomicUsize>,   // rounds owned and not finished (cleanup waits on it)
-    too_large: AtomicUsize,            // how many times the count passed TOO_LARGE
+    count: CachePadded<AtomicIsize>,        // retired, not yet freed; SIGNED
+    due: CachePadded<AtomicU64>,            // a round runs once now ≥ due
+    owned_rounds: CachePadded<AtomicUsize>, // owned and not finished (cleanup waits on it)
+    too_large: AtomicUsize,                 // times the count passed TOO_LARGE
     period: u64,
 }
 
 impl Trigger {
-    pub(crate) fn new(period: u64, now: u64) -> Self;   // due = now + period
-
-    /// After a retire added `n` objects. Some: the caller owns a round.
-    pub(crate) fn on_retire(&self, n: isize, threshold: isize,
-                            now: impl FnOnce() -> u64) -> Option<Round> {
-        // c = count.fetch_add(n, /* ? */) + n                 — free: the add returns it
-        // if c > TOO_LARGE → too_large += 1
-        // count trigger:  while c ≥ threshold { CAS count c → 0 (/* ? */):
-        //                    won  → due = now() + period (rule 2); return self.own(c)
-        //                    lost → c = current }
-        // time trigger (only if the count did not fire):
-        //   t = now(); d = due.load(/* ? */)
-        //   if t ≥ d && CAS due d → t + period wins:
-        //       taken = count.swap(0, /* ? */)                 — rule 3: split, never share
-        //       if taken ≤ 0 { count += taken (give it back); return None }
-        //       return self.own(taken)
-        // None
-    }
-
-    /// cleanup(): own whatever is counted now. None if nothing is.
-    pub(crate) fn take_now(&self) -> Option<Round>;     // swap(0); ≤ 0 → give back, None
-
-    /// The owner reports. count += taken − freed (may go < 0, rule 1); owned −= 1.
-    pub(crate) fn end_round(&self, round: Round, freed: isize);
-
-    pub(crate) fn owned(&self) -> usize;
-
-    fn own(&self, taken: isize) -> Option<Round>;       // owned += 1 (/* ? */); Some(Round { taken })
+    pub(crate) fn new(period: u64) -> Self;                       // due = now_ns() + period
+    /// After a retire added `num` objects. Count first; clock only if the count did not
+    /// fire. Some: the caller owns a round.
+    /// Pass item 3: a TIME round always runs — taken = count.swap(0), even if ≤ 0, no
+    /// give-back. With per-thread piles the count lags (≤ 19 per thread), so a slow
+    /// retirer's objects may be on the piles while the count says 0; only a round that
+    /// runs anyway frees them. The signed count absorbs it: freed > taken → negative, and
+    /// the late flushes bring it back.
+    pub(crate) fn on_retire(&self, num: isize, threshold: isize,
+                            now: impl FnOnce() -> u64) -> Option<Round>;
+    /// For cleanup. Pass item 3: always a round — taken = count.swap(0), even if ≤ 0.
+    pub(crate) fn take_now(&self, now: impl FnOnce() -> u64) -> Round;
+    pub(crate) fn end_round(&self, round: Round, freed: isize);   // count += taken − freed
+    pub(crate) fn owned_rounds(&self) -> usize;
 }
+// every access is Relaxed: no other memory is handed over through count, due or too_large.
+// L34: owned_rounds is the exception — Release in end_round, Acquire in cleanup's wait.
 ```
 
-## 5. `reclaimer.rs` — the trait gains the round (§12)
+## 5. `reclaimer.rs` — the trait gains the round (L28)
 
 ```rust
 pub use crate::trigger::Round;
@@ -101,26 +112,30 @@ pub unsafe trait Reclaimer {
 
     /// Puts `obj` on the pile. Some: this call made the caller the owner of a round.
     /// # Safety — unchanged (Rule 1, once, not used after)
-    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;
+    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;   // was ()
 
-    /// Runs a round the caller owns: free what no reader protects, report to the trigger.
-    fn run_round(&self, round: Round);
-
-    fn take_round_now(&self) -> Option<Round>;          // for cleanup
-    fn rounds_in_progress(&self) -> usize;              // for cleanup
+    /// Runs a round the caller owns. end_round FIRST, then re-raise a reclaim's panic (D1).
+    fn run_round(&self, round: Round);                  // ✅ declared
+    /// D5: the deadline without a retire — trigger.on_retire(0, threshold, now_ns).
+    fn tick(&self) -> Option<Round>;
+    /// D4: a round handed to an executor that never ran — trigger.end_round(round, 0).
+    fn abandon_round(&self, round: Round);
+    fn take_round_now(&self) -> Option<Round>;          // ✅ declared — cleanup; a scheme with
+                                                        // a Trigger always returns Some (item 3)
+    fn rounds_in_progress(&self) -> usize;              // ✅ declared — cleanup
 }
 ```
 
-`leak.rs`: `retire` → `None`; `run_round` → `unreachable!` (no `Round` can exist);
-`take_round_now` → `None`; `rounds_in_progress` → `0`.
+`leak.rs`: `retire` → `None`; `run_round`, `abandon_round` → `unreachable!` (no `Round`
+can exist); `tick`, `take_round_now` → `None`; `rounds_in_progress` → `0`.
 
-## 6. `test_support.rs` — `FreeAll`, the test scheme
+## 6. `test_support.rs` — `FreeAll`, the test scheme (L28, then L30)
 
 ```rust
 /// Frees every retired object at every round. Correct ONLY because tests that use it
 /// hold no guards. Its guard is Leak's (protects nothing).
 pub(crate) struct FreeAll {
-    pile: RetiredList,          // one head is enough for tests; the bench uses ShardedList
+    pile: RetiredList,          // L28: one shared pile. L30: piles: Arc<ThreadPiles>
     trigger: Trigger,
     threshold: isize,           // tests set it (1 for the chain test, 1000 by default)
 }
@@ -128,113 +143,263 @@ pub(crate) struct FreeAll {
 unsafe impl Reclaimer for FreeAll {
     type Guard = LeakGuard;
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round> {
-        // pile.push(obj), THEN trigger.on_retire(1, threshold, clock::now_ns)  — push first
+        // L28: pile.push(obj), THEN trigger.on_retire(1, threshold, now_ns)   — push first
+        // L30: let n = piles.mine().push(obj)?; trigger.on_retire(n, threshold, now_ns)
     }
     fn run_round(&self, round: Round) {
-        // freed = free_all(pile.take_all()); trigger.end_round(round, freed)
+        // let (freed, panic) = free_all(take every pile);
+        // trigger.end_round(round, freed);                 // D1 level 2: ALWAYS first
+        // if let Some(p) = panic { resume_unwind(p) }       // then re-raise
     }
-    fn take_round_now(&self) -> Option<Round> { self.trigger.take_now() }
-    fn rounds_in_progress(&self) -> usize { self.trigger.owned() }
+    fn tick(&self) -> Option<Round> { /* trigger.on_retire(0, threshold, now_ns) */ }
+    fn abandon_round(&self, round: Round) { /* trigger.end_round(round, 0) */ }
+    fn take_round_now(&self) -> Option<Round> { /* Some(trigger.take_now(now_ns)) */ }
+    fn rounds_in_progress(&self) -> usize { /* trigger.owned_rounds() */ }
 }
 
 impl Drop for FreeAll {
-    // teardown (L34): free_all(pile.take_all()) — no scan: no guard can exist
+    // teardown (L35): free_all(take every pile) — no scan: no guard can exist
 }
 
-/// A node whose reclaim retires its child into the same domain (the L31 chain).
+/// A node whose reclaim retires its child into the same domain (the flattener's real case).
 pub(crate) struct ChainNode { link: RetireLink, child: *mut ChainNode,
                               domain: Domain<FreeAll>, drops: Arc<AtomicUsize> }
 // Each node holds a Domain clone, so the domain cannot drop while nodes wait on its pile:
-// the L31 test must end with domain.cleanup(), not rely on teardown.
+// a chain test must end with domain.cleanup(), not rely on teardown.
 ```
 
-## 7. `domain.rs` — who pays (§12)
+## 7. `domain.rs` — who pays (L28, L33–L35)
 
 ```rust
 struct Inner<R> {
     scheme: R,
-    roots: RootRegistry,
-    executor: Option<Executor>,         // None = inline
+    roots: RootRegistry,                                 // ✅ C1, debug only
+    executor: Option<Arc<dyn Executor>>,                 // None = inline; Arc = shareable
+    backlog: AtomicUsize,                                // offloaded, not yet run
+    backlog_warnings: AtomicUsize,                       // item 8: times backlog went above 10
+    failed_rounds: AtomicUsize,                          // D2: this domain's rounds that panicked
+    first_failure: Mutex<Option<Box<dyn Any + Send>>>,   // D2 + item 2: both paths; cleanup re-raises
+}
+
+// Item 6 — precondition of teardown (C5 requirement, nothing to do in C4): a scheme's guard
+// must hold an Arc that keeps the scheme alive (hazard pointers: an Arc to the scheme).
+// Teardown frees without a scan because no reader can exist; that is only true if no guard
+// can outlive the domain. FreeAll's and Leak's guards protect nothing, so C4 is unaffected.
+
+impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
+    /// D5: called by the executor on its poll. Runs the round inline on the executor
+    /// thread (run_or_defer + the offload policy), NOT through dispatch, which would
+    /// offload it to the executor's own channel.
+    fn tick(&self) { /* if let Some(r) = scheme.tick() {
+                              let left = run_or_defer(… self.run_caught(r) …);   // item 2
+                              debug_assert!(left.is_empty()) } */ }
 }
 
 impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
-    pub fn new(scheme: R) -> Self;                       // inline
-    pub fn with_offload(scheme: R) -> Self;              // Arc::new_cyclic: the executor gets Weak
+    pub fn new(scheme: R) -> Self;                                      // ✅ exists — inline
+    pub fn with_offload(scheme: R) -> Self;                             // private ThreadExecutor, poll 1 s
+    pub fn with_executor(scheme: R, shared: Arc<dyn Executor>) -> Self; // shared executor
+    // both: executor.add_tick(Arc::downgrade(&inner)) AFTER Arc::new returns — not inside
+    // Arc::new_cyclic (a tick during construction would see the domain as dead) (D5)
+    pub fn failed_rounds(&self) -> usize;                               // D2
 
-    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {
-        // debug root check (as now)
+    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {           // ✅ exists, L28:
+        // debug root check (C1)
         // if let Some(round) = scheme.retire(obj) { self.dispatch(round) }
     }
 
     fn dispatch(&self, round: Round) {
-        // L33: if an executor exists → backlog + 1; executor.execute(OffloadedRound)
-        // else                      → flatten::run_or_defer(Box::new(move || scheme.run_round(round)))
-        //                              (L28 calls scheme.run_round(round) directly; L32 wraps it)
-        // (the job captures an Arc clone of `inner`: a deferred job outlives this call)
-    }
-
-    /// Returns when everything reclaimable at the call is freed.
-    pub fn cleanup(&self) {
-        // if let Some(r) = scheme.take_round_now() { flatten::run_or_defer(..r..) }  — inline, even with offload
-        // while scheme.rounds_in_progress() > 0 { thread::yield_now() }
+        // L28: scheme.run_round(round)                          (a direct call first)
+        // L33 (D3 + item 1: try_defer hands back the VALUE, so the Round is still ours):
+        //   let inner = Arc::clone(&self.inner);
+        //   let Some(round) = flatten::try_defer(round, move |r| inner.run_caught(r)) else {
+        //       return;                                         // in a round: queued, runs after it
+        //   };
+        //   match &self.inner.executor {
+        //       Some(ex) => { if backlog.fetch_add(1, Relaxed) + 1 > 10 { backlog_warnings += 1 }
+        //                     ex.execute(OffloadedRound::new(RoundJob {
+        //                         weak: Arc::downgrade(&self.inner), round })) }
+        //       None     => { let inner = Arc::clone(&self.inner);
+        //                     let left = flatten::run_or_defer(Box::new(move || inner.run_caught(round)));
+        //                     debug_assert!(left.is_empty()) }  // backstop: every job catches its own
+        //   }
+        // RoundJob<R> { weak: Weak<Inner<R>>, round: Round } implements OffloadedJob (§9):
+        //   run:     let Some(inner) = weak.upgrade() else { return };      // dead domain
+        //            let left = flatten::run_or_defer(… inner.run_caught(round) …);
+        //            debug_assert!(left.is_empty());
+        //            inner.backlog.fetch_sub(1, Relaxed);
+        //   abandon: let Some(inner) = weak.upgrade() else { return };      // D4: never ran
+        //            inner.scheme.abandon_round(round);
+        //            inner.backlog.fetch_sub(1, Relaxed);
+        // (the upgraded Arc may be the last: Inner can drop on the executor thread)
     }
 }
 
-// (changed 2026-11-15: no `Inner::run` helper; every inline round goes through
-//  flatten::run_or_defer, including the one `cleanup` owns)
+impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
+    /// Item 2: runs one round and charges a panic to THIS domain, whichever thread's
+    /// flatten loop runs it (a round of domain Y can be queued in domain X's loop).
+    fn run_caught(&self, round: Round) {
+        // if let Err(p) = catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
+        //     self.record_failure(p)
+        // }
+    }
+
+    /// D2 as revised by item 2 — the one failure policy, the same on every path:
+    /// failed_rounds += 1; keep the payload in first_failure if it is empty. No immediate
+    /// re-raise (not inline, never on the executor thread); cleanup() re-raises it.
+    /// No automatic re-run (D1 already freed everything except the bad object).
+    fn record_failure(&self, payload: Box<dyn Any + Send>);
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
+
+    /// L34: returns when everything reclaimable at the call is freed.
+    pub fn cleanup(&self) {
+        // flatten::assert_not_in_round("cleanup")                  — item 4: would deadlock
+        // if let Some(r) = scheme.take_round_now() { run_or_defer(… inner.run_caught(r) …) }
+        //                                                            (always Some with a Trigger, item 3)
+        // while scheme.rounds_in_progress() > 0 { backoff }        — Acquire; pairs with end_round
+        // if let Some(p) = first_failure.take() { resume_unwind(p) }   — D2 / item 2
+        // (takes every thread's pile, partial and uncounted ones included: they are visible)
+    }
+}
 
 impl Domain<Leak> {
-    pub fn global() -> &'static Domain<Leak>;   // static OnceLock; the per-scheme pattern
+    pub fn global() -> &'static Domain<Leak>;   // L35: static OnceLock; never dropped;
+}                                               //   one per concrete scheme
+```
+
+## 8. `flatten.rs` ✅ (L32), plus `try_defer` (L33, D3)
+
+```rust
+thread_local! { IS_IN_ROUND: Cell<bool>;  DEFERRED: RefCell<VecDeque<Box<dyn FnOnce()>>> }
+// loom's thread_local! under cfg(loom)
+
+/// A job that panicked: its payload, for whoever decides what happens next.
+pub(crate) struct Failed { pub(crate) payload: Box<dyn Any + Send> }
+
+/// ✅ The only way to run a round. Inside a round: queue `job`, return empty. Otherwise run
+/// `job`, then every queued job, each under catch_unwind; return the ones that panicked.
+#[must_use] pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>) -> Vec<Failed>;
+
+/// L33, D3 + item 1: inside a round, queue `job(value)` and return None; otherwise hand the
+/// VALUE back (not a boxed job), so the caller still owns it and may offload it. A value
+/// handed back proves this thread is not in a round.
+pub(crate) fn try_defer<T: 'static>(value: T, job: impl FnOnce(T) + 'static) -> Option<T>;
+
+/// Item 4: panics with "`what` called inside a round on this thread" (cleanup would deadlock).
+pub(crate) fn assert_not_in_round(what: &str);
+
+// Item 5: every thread_local access uses try_with. During thread exit (a TLS destructor
+// that retires), the flag and queue may already be gone: run_or_defer then runs the job
+// directly, try_defer hands the value back, assert_not_in_round does nothing.
+// private: fn is_in_round() -> bool; struct ClearOnExit (clears the flag in Drop)
+// rule: DEFERRED is never borrowed while a job runs (a job may call run_or_defer)
+```
+
+## 9. `executor.rs` — offload (L31, L33)
+
+```rust
+// Item 7 (visibility): Executor, Tick, OffloadedRound, ThreadExecutor are `pub` — an
+// application implements Executor, and OffloadedRound appears in its signature.
+// OffloadedJob is `pub(crate)` — only a domain builds one.
+
+/// The application chooses where offloaded rounds run (folly's set_executor).
+pub trait Executor: Send + Sync + 'static {
+    fn execute(&self, round: OffloadedRound);
+    /// D5, required: tick `tick` on every poll while it upgrades; drop it once it doesn't.
+    fn add_tick(&self, tick: Weak<dyn Tick>);
 }
-```
 
-## 8. `flatten.rs` — a round inside a round runs after it
+/// D5: what an executor ticks. Implemented by a domain's Inner.
+pub trait Tick: Send + Sync { fn tick(&self); }
 
-```rust
-// ═══════════════════════════════════════════════════════════ flatten.rs  (L32)
-thread_local! { IN_ROUND: Cell<bool>;  DEFERRED: RefCell<VecDeque<Box<dyn FnOnce()>>> }
-// (loom's thread_local! under cfg(loom))
+/// One owned round with two exits (D4). Crate-private: only a domain builds one.
+/// One owner of the `Round`; exactly one of the two methods ever runs.
+pub(crate) trait OffloadedJob: Send {
+    fn run(self: Box<Self>);        // run_or_defer(run_round) · backlog − 1 · handle_failures
+    fn abandon(self: Box<Self>);    // abandon_round (count restored) · backlog − 1
+}
 
-/// The only way in. Runs `job` as a round on this thread. If this thread is already
-/// inside a round, `job` is queued and run after it; otherwise this thread becomes the
-/// outer loop: run `job`, then pop and run queued jobs until the queue is empty.
-/// The caller never checks anything — it cannot use this the wrong way.
-pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>);
+/// One owned round, type-erased: a `dyn Executor` receives it without knowing the scheme.
+pub struct OffloadedRound { job: Option<Box<dyn OffloadedJob>> }
+impl OffloadedRound {
+    pub(crate) fn new(job: impl OffloadedJob + 'static) -> Self;   // Some(Box::new(job))
+    /// The executor calls this.
+    pub fn run(mut self);           // if let Some(job) = self.job.take() { job.run() }
+}
+impl Drop for OffloadedRound {
+    // D4: if let Some(job) = self.job.take() { job.abandon() }  — it never ran (send failed,
+    // or a custom executor dropped it). `take()` is why `job` is an Option: a type with Drop
+    // cannot have a field moved out of it (E0509). Nothing runs a round inside Drop.
+}
+// (changed 2026-11-26: a trait with two methods instead of FnOnce(Run) + enum Run)
 
-// private: fn in_round() -> bool;   fn defer(job);
-// rules inside run_or_defer:
-//   - the flag is cleared even if a job panics (a guard struct with Drop)
-//   - never hold DEFERRED.borrow_mut() while a job runs: the job may call run_or_defer
-```
-
-*Changed 2026-11-15: three public functions (`in_round`, `defer`, `run_flattened`) became
-one entry point, `run_or_defer` — see `plan/reclaim_c4.md`, "Changed (2026-11-15): the
-flattener has one entry point".*
-
-## 9. `executor.rs` — offload (§12)
-
-```rust
-pub(crate) struct Executor {
-    tx: Option<mpsc::Sender<Round>>,    // None after drop starts
+/// Built in (the default of with_offload): one thread + std::sync::mpsc.
+pub struct ThreadExecutor {
+    tx: Option<mpsc::Sender<OffloadedRound>>,    // None once drop starts
     thread: Option<JoinHandle<()>>,
-    backlog: Arc<AtomicUsize>,          // sent, not yet finished
-    too_backlogged: AtomicUsize,        // warnings: backlog > 10
+    ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>>,      // one per registered domain; shared with the
+                                                 // thread (approved 2026-11-26)
 }
-
-impl Executor {
-    /// `run` holds a Weak: upgrade per round; failed upgrade → the scheme is gone → exit.
-    pub(crate) fn spawn(run: impl Fn(Round) -> bool + Send + 'static) -> Self;
-    pub(crate) fn send(&self, round: Round);    // backlog += 1; > 10 → warning
+impl ThreadExecutor { pub fn spawn(poll: Duration) -> Arc<Self>; }   // poll ≠ period: each
+                                                                     // Trigger keeps its own due
+impl Executor for ThreadExecutor { /* execute: tx.send; add_tick: push */ }
+// thread loop: recv_timeout(poll) → Ok(job) = job.run(); Timeout = tick every live
+//              registered domain, `retain` only the ones that upgrade
+impl Drop for ThreadExecutor {
+    // runs when the LAST Arc drops (several domains may share it);
+    // drop tx (the thread's recv ends); join — UNLESS this is the executor thread itself
 }
-
-impl Drop for Executor {
-    // drop tx (the thread's recv() ends);
-    // join — UNLESS thread::current().id() is the executor's own (last Arc dropped there)
-}
+// later (PRODUCT_TREE.md §9, item 3): std::sync::mpsc → the bounded channel in
+// concurrent-utils; a full channel then runs the round inline.
 ```
 
-Note: while an offloaded round waits in the channel it is still *owned*, so
+While an offloaded round waits in the channel it is still *owned*, so
 `rounds_in_progress()` covers it — `cleanup()` needs no separate backlog check.
+
+## 10. `thread_piles.rs` — each thread's own pile, visible to every round (L30; D7, D8)
+
+```rust
+/// Every thread's own pile, in a list the scheme owns: only grows, never freed while the
+/// scheme lives, a pile reused after its thread exits. Its own type, not Registry<P> (D7):
+/// releasing a pile must keep its objects, and Payload::clear would empty them.
+pub(crate) struct ThreadPiles {
+    id: u64,                                   // D8: from a global counter, never reused
+    head: AtomicPtr<CachePadded<ThreadPile>>,
+    orphan: CachePadded<ThreadPile>,           // item 5: for retires during thread exit
+}
+pub(crate) struct ThreadPile {
+    pile: RetiredList,                         // owner pushes, a round takes (C2's loom-checked pair)
+    in_use: AtomicBool,                        // claimed by one thread; released at thread exit
+    since_flush: AtomicIsize,                  // owner-only, Relaxed: retires not yet counted
+    next: UnsafeCell<*const CachePadded<ThreadPile>>,
+}
+
+impl ThreadPiles {
+    pub(crate) fn new() -> Arc<Self>;          // a scheme holds Arc<ThreadPiles> (D7)
+    /// This thread's pile: found in the thread_local by `id`, or claimed (reuse a free one,
+    /// else push a new one) and remembered there. Item 5: if the thread_local is gone
+    /// (thread exit, `try_with` fails), the shared `orphan` pile — contended, but rare.
+    /// `iter()` includes the orphan pile, so rounds free it like any other.
+    pub(crate) fn mine(self: &Arc<Self>) -> &ThreadPile;
+    /// Every pile, in use or free: a round takes from all of them.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ThreadPile>;
+}
+impl ThreadPile {
+    /// Pushes `obj` (uncontended). Returns Some(20) every 20th push, then since_flush = 0.
+    pub(crate) unsafe fn push<T: Retirable>(&self, obj: *mut T) -> Option<isize>;
+    pub(crate) fn take_all(&self) -> *mut RetireLink;
+}
+impl Drop for ThreadPiles { /* frees every ThreadPile (the objects were taken by the scheme's Drop) */ }
+
+// D8 — finding and handing back a thread's pile:
+thread_local! { static MINE: RefCell<Vec<Entry>> }
+struct Entry { id: u64, owner: Weak<ThreadPiles>, pile: *const ThreadPile }
+// lookup: by id; entries whose owner no longer upgrades are pruned
+// thread exit (Drop of the thread_local's Vec): for each entry, if owner.upgrade() succeeds,
+//   pile.in_use.store(false, Release) — a dead scheme's freed pile is never written
+```
 
 ---
 
@@ -242,26 +407,45 @@ Note: while an offloaded round waits in the channel it is still *owned*, so
 
 | Lesson | Test | Kind | Negative control (must go red) |
 |---|---|---|---|
-| L28 | all existing tests still pass; `free_all` returns the right count | std | — |
-| L29 | 999 retires → no round; the 1,000th → one round of 1,000 | std | threshold off by one |
-| L29 | `end_round(Round{taken:0}, 1)` → count −1; a late `+1` → 0 | std | count as `AtomicUsize` → huge value, a round starts |
-| L29 | two threads cross the threshold together → exactly one owner | loom | CAS replaced by load + store → two owners |
-| L29 | **bench**: sharded+chains pile alone vs + `fetch_add` per object vs + per chain of 20, 8 threads | bench | — (predictions: ≈ 0.85 / ≈ 125 / ≈ 7 ns per object) |
-| L30 | fake clock: before due → None; after due → one round; due moved by a count round | std | rule 2 removed → a time round right after a count round |
-| L30 | count trigger and time trigger at once → total taken = total counted | loom | time owner without `swap(0)` → counted twice |
-| L30 | **bench**: `Instant::now()` cost on the M2 | bench | — (prediction: "tens of ns") |
-| L31 | 10,000-deep `ChainNode` chain, threshold 1, on a 64 KB thread stack → 10,000 drops | std | without the flattener: stack overflow (aborts — run it by hand, `#[ignore]`) |
-| L32 | same drops with `new` and `with_offload`; the dropping thread differs | std | — |
-| L32 | executor blocked, 11 rounds sent → one backlog warning | std | — |
-| L32 | drop the domain → the executor thread exits (joined) | std | executor holds an `Arc` → never exits (test times out) |
-| L33 | a round running on T2 while main calls `cleanup()` → all drops seen after it | loom | counter incremented after `take_all` / no wait → red |
-| L34 | domain dropped with objects on the pile → all dropped; Miri no leaks | std + Miri | empty `Drop` → Miri `memory leaked` |
-| L34 | `Domain::<Leak>::global()` twice → same address | std | — |
-| L34 | count above 100,000 → one too-large warning | std | — |
+| ✅ L29 | 999 → no round; the 1,000th → one round of 1,000; the floor; signed dip; due moved by a count round; time round below the threshold; give-back | std | (run during L29) `due = 0`, `store` give-back |
+| L28 | **update** the give-back test (item 3): a time round with count −2 now RUNS (taken −1); `take_now` with count 0 returns a round | std | old give-back code → no round |
+| ✅ L29 | two threads cross the threshold → exactly one owner | loom | CAS → load + store → two owners |
+| ✅ L29 | bench: per object / per chain / clock / control | bench | — (recorded in `benches/trigger.rs`) |
+| ✅ L32 | depth 1 on a 10,000 chain; FIFO; defer-more; `[A, panic, B]`; inner call empty | std + Miri | direct call → depth 10,001 |
+| L28 | 1,000 retires through `Domain<FreeAll>` → 1,000 drops; 999 → 0 | std | `Domain::retire` ignores the round → 0 drops |
+| L28 | a panicking `reclaim` in the middle of a chain → every other object freed; the count restored | std | `free_all` without catch_unwind → leak (Miri) |
+| L30 | owner pushes while a round takes → nothing lost | loom | owner push with a plain store → a lost object |
+| L30 | a thread retires 10 and exits → the next round frees them; a new thread reuses the pile | std | no hand-back → a new pile per thread |
+| L30 | a scheme dropped before a thread exits → that thread's exit writes nothing | Miri | no `Weak` check → use-after-free |
+| L30 | a thread retires 10 (count still 0) → `cleanup()` frees all 10 | std | `take_now` gives back ≤ 0 → 0 freed (item 3) |
+| L30 | a TLS destructor retires at thread exit → lands on the orphan pile, freed later; no abort | std | `with` instead of `try_with` → abort (item 5) |
+| L31 | a slow retirer (offload) is freed within period + poll, though its count is 0 | std | no tick, or a time round that gives back ≤ 0 → never freed |
+| L31 | two domains on one executor → both ticked; a dropped one removed | std | — |
+| L33 | same drops with `new` and `with_offload`; the dropping thread differs | std | — |
+| L33 | a round owned inside a round on the executor thread → queued, not sent | std | `dispatch` without `try_defer` → sent to its own channel |
+| L33 | 11 rounds sent to a blocked executor → `backlog_warnings == 1` | std | — |
+| L33 | X's round frees an object that retires into Y, whose round panics → Y's `failed_rounds == 1`, X's 0 | std | failures returned to the outer caller → charged to X (item 2) |
+| L34 | `cleanup()` called inside a round → panics with a clear message | std | no assert → deadlock (test times out) (item 4) |
+| L33 | an `OffloadedRound` dropped unrun → count restored, `rounds_in_progress` 0 | std | empty `Drop` → `cleanup` never returns (test times out) |
+| L33 | drop the domain → the executor thread exits (joined) | std | executor holds an `Arc` → never exits |
+| L34 | a round running on T2 while main calls `cleanup()` → all drops seen after it | loom | `owned_rounds` Relaxed / no wait → red |
+| L34 | an offloaded round panics → `cleanup()` re-raises it; `failed_rounds() == 1` | std | — |
+| L35 | domain dropped with objects on the piles → all dropped; Miri no leaks | std + Miri | empty `Drop` → Miri `memory leaked` |
+| L35 | `Domain::<Leak>::global()` twice → same address | std | — |
+| L35 | count above 100,000 → one too-large warning | std | — |
 
 ## Docs to write as you go
 
-- `Trigger::on_retire`: the time trigger only fires inside `retire`; a *stopped* retirer's
-  garbage waits for `cleanup()` or teardown.
+- `Domain::new` (inline): the deadline is checked only at count updates, every 20 retires
+  per thread; a thread that stops early waits for the next round, `cleanup()` or teardown
+  (D6). A strict deadline needs offload.
+- `Domain::with_offload` / `with_executor`: deadline ≤ period + poll (3 s by default).
 - `Domain::global()`: never dropped; `reclaim` side effects of its leftover garbage never run.
 - `FreeAll`: correct only without guards.
+- `Retirable::reclaim`: a panic is caught; the rest of the round still runs; the object that
+  panicked counts as freed; the panic is charged to its own domain (`failed_rounds()`) and
+  re-raised by that domain's next `cleanup()` — on both paths (item 2).
+- The crate assumes `panic = "unwind"`. With `panic = "abort"` nothing is caught, and a
+  panicking `reclaim` ends the process (item 9).
+- `Domain::cleanup()`: must not be called from inside a round (from a `reclaim`); it panics
+  if it is (item 4).

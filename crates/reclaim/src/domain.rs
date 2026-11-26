@@ -1,6 +1,9 @@
+use crate::executor::Executor;
 use crate::root::RootRegistry;
 use crate::sync::AtomicPtr;
+use crate::trigger::Round;
 use crate::{Reclaimer, Retirable, Root};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 pub struct Domain<R> {
@@ -10,6 +13,8 @@ pub struct Domain<R> {
 struct Inner<R> {
     scheme: R,
     roots: RootRegistry,
+    executor: Option<Box<dyn Executor>>,
+    backlog: AtomicUsize,
 }
 
 impl<R> Domain<R> {
@@ -18,6 +23,8 @@ impl<R> Domain<R> {
             inner: Arc::new(Inner {
                 scheme,
                 roots: RootRegistry::new(),
+                executor: None,
+                backlog: AtomicUsize::new(0),
             }),
         }
     }
@@ -86,7 +93,13 @@ impl<R: Reclaimer> Domain<R> {
         );
         // SAFETY: `Reclaimer::retire` asks for the same three promises that
         // this function asks of its own caller, and we pass `obj` on unchanged.
-        unsafe { self.inner.scheme.retire(obj) }
+        if let Some(round) = unsafe { self.inner.scheme.retire(obj) } {
+            self.dispatch(round);
+        }
+    }
+
+    pub fn dispatch(&self, round: Round) {
+        todo!()
     }
 }
 

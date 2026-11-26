@@ -2,7 +2,7 @@
 
 > **Covers**: edit 7 of `plan/reclaim_ladder.md`, C4. Planned 15 h + ≈ 4 h modeling, + 1 h for
 > the trigger bench added in L26, + 0.5 h for the `Executor` trait, + 3 h for per-thread piles
-> (L29's new direction, 2026-11-15), + 0.5 h for the inline dispatch in `Domain` = **24 h**.
+> (L29's new direction, 2026-11-15), + 0.5 h for the inline dispatch in `Domain`, + 1.5 h for D1/D4/D8, + 1 h for the design pass (2026-11-26) = **26.5 h**.
 > **Before**: C3 closed (2026-11-07): `Registry<P>`, `Record<P>`, `claim` / `release` / `iter`.
 > **The learner types all code, tests and doc comments** unless he says "you write this".
 > **Lessons continue the numbering**: C3 ended at L24, so C4 is L25–L34.
@@ -14,9 +14,9 @@
 |---|---|---|---:|
 | Map | L25 | the map retold | 0.5 h |
 | Model | L26–L27 | `notes/reclaim_model.md` §11, every C4 signature | 4 h |
-| Core | L28 | the `Trigger` component; `Domain::retire` running a round inline; a test scheme that embeds it and frees on every round | 1.5 h |
-| Behaviour | L29–L35 | count trigger + its bench, per-thread piles, time trigger, flattener, offload, `cleanup`, teardown + `global` + warnings | 18 h |
-| | | **total** | **24 h** |
+| Core | L28 | the `Trigger` component; `Domain::retire` running a round inline; a test scheme that embeds it and frees on every round; `free_all` panic-safe; time rounds always run | 2.5 h |
+| Behaviour | L29–L35 | count trigger + its bench, per-thread piles, time trigger, flattener, offload, `cleanup`, teardown + `global` + warnings | 19.5 h |
+| | | **total** | **26.5 h** |
 
 ---
 
@@ -125,15 +125,15 @@ is the one piece of that axis C4 carries.
 | L25 ✅ 2026-11-11 | Map | the map above, retold | 0.5 h |
 | L26 ✅ 2026-11-11 | Model | when a round runs: count, threshold, owner, signed count, due time | 2.5 h |
 | L27 ✅ 2026-11-11 | Model | who pays: inline vs offload, the flattener, `cleanup`, teardown, `global` | 1.5 h |
-| L28 ◐ | Core | the `Trigger` component ✅ (built + 8 std tests). Open: `Reclaimer::retire` returns `Option<Round>`; **`Domain::retire` runs an owned round inline** (the first piece of `Domain` work); a test scheme that embeds the `Trigger` | 1.5 h (≈ 1 h left) |
+| L28 ◐ | Core | the `Trigger` component ✅ (built + 8 std tests). Open: `Reclaimer::retire` returns `Option<Round>`; **`Domain::retire` runs an owned round inline** (the first piece of `Domain` work); a test scheme that embeds the `Trigger`; `free_all` panic-safe (D1); time / `take_now` rounds always run (pass item 3) | 2.5 h (≈ 2 h left) |
 | L29 ✅ 2026-11-15 | Behaviour | count trigger + owner (loom: exactly one owner); signed count test; **bench**: count per object vs per chain at 8 threads | 3 h |
-| L30 | Behaviour | **per-thread piles** (new, L29): the list of piles with claim/release reuse; push to own pile + local count, shared count every 20; a round takes all piles; loom: owner push vs round take, an exited thread's pile taken and reused | 3 h |
-| L31 | Behaviour | time trigger, revised: the executor's periodic round (`recv_timeout(period)`); the due check at each count update; a slow retirer is still freed | 1.5 h |
-| L32 | Behaviour | flattener: one entry point, `run_or_defer` (callers never check `in_round`); nested retire stays one round deep; the flag survives a panic | 2 h |
-| L33 | Behaviour | `Executor` trait + `ThreadExecutor`; **`Domain::with_offload` and the dispatch: defer / offload / inline** (same frees, different thread pays; backlog warning) | 3.5 h |
+| L30 | Behaviour | **per-thread piles** (new, L29; D7, D8): the list of piles with claim/release reuse; push to own pile + local count, shared count every 20; a round takes all piles; loom: owner push vs round take, an exited thread's pile taken and reused; the `thread_local` entry with a `Weak` owner | 3.5 h |
+| L31 | Behaviour | time trigger, revised: the executor's periodic round (`recv_timeout(period)`); the due check at each count update; a slow retirer is still freed; **per-domain tick registration on a shared executor** (see "Open for L31") | 1.5 h |
+| L32 ✅ 2026-11-15 | Behaviour | flattener: one entry point, `run_or_defer` (callers never check `in_round`); nested retire stays one round deep; the flag survives a panic | 2 h |
+| L33 | Behaviour | `Executor` trait + `ThreadExecutor`; **`Domain::with_offload` / `with_executor` (`Option<Arc<dyn Executor>>`) and the dispatch: defer / offload / inline** (same frees, different thread pays; backlog warning); `try_defer` (D3, pass 1), `run_caught` / `record_failure` (D2, pass 2), `abandon_round` (D4); `try_with` fallbacks (pass 5) | 4.5 h |
 | L34 | Behaviour | **`Domain::cleanup()`** → the scheme's: in-progress rounds counted; takes every thread's pile | 2.5 h |
 | L35 | Behaviour | teardown (the scheme's `Drop`), **`Domain::global()`**, list-too-large warning; journal | 2.5 h |
-| | | **total** | **24 h** |
+| | | **total** | **26.5 h** |
 
 ### L25 — The map  ✅ 2026-11-11
 - **Output**: the eight steps retold. Corrected: the count and the due time are two
@@ -225,7 +225,9 @@ meets this cycle (its queue and channel crates depend on `crossbeam-utils` only,
 
 - **B — the application chooses the executor (folly).** `reclaim` defines a public
   `Executor` trait: "run this offloaded round on some thread". `Domain::new` runs rounds
-  inline; `Domain::with_offload(scheme, executor)` takes any `Executor`. `reclaim` ships one,
+  inline; `Domain::with_offload(scheme, executor)` takes any `Executor` *(superseded
+  2026-11-26: `with_offload(scheme)` + `with_executor(scheme, Arc<dyn Executor>)` — see
+  "Decided for L33")*. `reclaim` ships one,
   `ThreadExecutor`: a thread plus a `std::sync::mpsc` channel. The backlog counter and its
   warning move from the executor into `Domain`, so they work for any executor. Signatures:
   `notes/reclaim_model.md` §12, "Changed 2026-11-15". Built in **L32** (+0.5 h: 3 → 3.5 h).
@@ -308,6 +310,180 @@ meets this cycle (its queue and channel crates depend on `crossbeam-utils` only,
 - **Gate**: you can name who pays in each of inline, offload and nested, and what
   `cleanup()` waits for
 - **Est**: 1.5 h
+
+# Design pass (2026-11-26) — all nine items approved
+
+A full walk of every path (inline, nested, offload, tick, cleanup, panic, thread exit,
+domain drop, executor drop) found nine problems; the learner approved every fix. Details and
+the exact sketch changes: `plan/reclaim_c4_sketch.md`, changelog line "Design pass, items
+1–9". In short:
+1. `try_defer` hands back the value (the `Round`), not a boxed job — else `dispatch` could
+   not offload.
+2. Each dispatched job catches its own panic and records it in its own domain; re-raise only
+   in `cleanup()` — **revises D2** (no immediate re-raise on the inline path).
+3. Time rounds and `take_now` rounds always run (no give-back for ≤ 0) — else a slow
+   retirer's uncounted objects are never freed, and `cleanup()` misses them. Changes built
+   `trigger.rs` and one L29 test.
+4. `cleanup()` inside a round panics (it would deadlock).
+5. `try_with` at thread exit: an orphan pile per `ThreadPiles`; `flatten` runs jobs directly.
+6. C5 requirement: a guard holds an `Arc` to its scheme, or teardown's "no reader" fails.
+7. Visibility: `Executor`, `OffloadedRound` `pub`; `OffloadedJob` `pub(crate)`; `Inner`
+   holds `Arc<dyn Executor>` (the code has `Box`).
+8. `backlog_warnings` counter in `Inner`.
+9. Docs: the crate assumes `panic = "unwind"`.
+
+Cost: +1 h (items 1, 3, 5 change built code) → C4 **26.5 h**.
+
+# Decided by the teacher (2026-11-26, on request): every open C4 question
+
+The learner asked for one fully working design. Each decision below closes a question
+recorded elsewhere in this file; the sections it closes stay below as history.
+
+**D1 — panics, all three levels** (closes "Open (2026-11-15)"). Each level does one job:
+- *Level 1, the pile:* `RetiredList::free_all` runs every `reclaim` under `catch_unwind`,
+  keeps going, and returns `(freed, first_panic)`. The rest of the chain is never leaked.
+  The panicking object counts as freed: its state is unknown, so it cannot be retried.
+  (C2 code; changed in L28.)
+- *Level 2, the round:* a scheme's `run_round` calls `trigger.end_round(round, freed)`
+  **first**, then, if `free_all` reported a panic, re-raises it with `resume_unwind`. No
+  guard needed: nothing else in a round can panic (the scan is the crate's own code).
+- *Level 3, the flattener:* unchanged — catches it, records a `Failed`, keeps draining.
+- **No automatic re-run.** Level 1 already freed everything except the bad object.
+
+**D2 — the failure policy, `Domain::handle_failures`** (closes point 2 of "from side
+questions"). `Inner` keeps `failed_rounds: AtomicUsize` and
+`first_failure: Mutex<Option<Box<dyn Any + Send>>>` — a domain-level diagnostic, like the
+backlog, because the domain cannot reach a scheme's `Trigger` generically.
+- **Inline path:** count each failure, then re-raise the first with `resume_unwind`: the
+  retiring thread sees the panic, as it would from a panicking `Drop` of a `Box`.
+- **Offload path:** count, and keep the first payload in `first_failure`. Never re-raise on
+  the executor thread: it serves every domain sharing it. `cleanup()` re-raises a stored
+  payload after it has waited, so a test or a shutdown path sees it.
+- `pub fn failed_rounds(&self) -> usize` for anyone who wants to look.
+
+**D3 — the executor sending to itself** (closes point 4): **option (c)**,
+`flatten::try_defer(job) -> Option<job>`. Inside a round it queues `job` and returns
+`None`; otherwise it hands `job` back, and `dispatch` offloads it or runs it with
+`run_or_defer`. The flag stays private, and a job handed back proves this thread is not in
+a round. (b) works too, but reopens the check `run_or_defer` was made to hide.
+
+**D4 — an `OffloadedRound` dropped without running** (closes point 3's gap). It holds
+`Option<Box<dyn OffloadedJob>>`, a crate-private trait with two exits:
+`run(self: Box<Self>)` and `abandon(self: Box<Self>)`. `OffloadedRound::run(self)` takes
+the job and calls `run`; its `Drop`, if the job is still there, calls `abandon`: upgrade,
+`scheme.abandon_round(round)` (= `trigger.end_round(round, 0)`), `backlog − 1`. The objects
+never left the piles, so the count is restored and a later round frees them. `Reclaimer`
+gains `fn abandon_round(&self, round: Round)`. Nothing runs a round inside a `Drop`.
+*(Changed 2026-11-26, the learner's choice: a trait with two methods instead of one
+`FnOnce(Run)` closure with a `Run::Yes | Run::No` flag. Both give one owner of the `Round`
+and two exits; the trait names each exit as its own method.)*
+
+**D5 — the tick** (closes "Open for L31", both questions).
+- `pub trait Tick: Send + Sync { fn tick(&self); }`. The `Executor` trait gains a
+  **required** `fn add_tick(&self, tick: Weak<dyn Tick>)`, so no executor silently loses
+  the deadline.
+- `Inner<R>` implements `Tick`: `if let Some(r) = scheme.tick() { … }` runs the round
+  **inline on the executor thread** (`run_or_defer` + the offload failure policy), **not**
+  through `dispatch`, which would offload it to the executor's own channel.
+- Registered **after** `Arc::new`, with `Arc::downgrade(&inner)` (the `new_cyclic` race).
+  Dead ticks are dropped on each pass (`retain` on a successful upgrade).
+- **Different periods:** the executor's timeout is only how often it *asks*; each domain's
+  `Trigger` decides with its own `due`. `with_offload` polls every 1 s, so the deadline is
+  at most period + 1 s (3 s by default). `ThreadExecutor::spawn(poll: Duration)`.
+
+**D6 — inline mode's deadline** (closes the L29/L31 open item): as proposed. The due check
+runs at each count update (every 20 retires per thread). A thread that stops before its
+20th retire leaves its objects on its visible pile; the next round any thread runs,
+`cleanup()` or teardown frees them. Documented: a strict deadline needs offload.
+
+**D7 — per-thread piles are their own type, `ThreadPiles`** (closes the L30 open item).
+Not `Registry<P>`: its `Payload::clear` contract means "release empties the payload", and a
+released pile must **keep** its objects. A scheme holds `piles: Arc<ThreadPiles>`.
+
+**D8 — finding a thread's pile, and handing it back at thread exit** (L30). One
+`thread_local` per thread: `RefCell<Vec<Entry>>`, `Entry { id: u64, owner: Weak<ThreadPiles>,
+pile: *const ThreadPile }`. `id` comes from a global counter and is never reused, so a new
+`ThreadPiles` at a freed one's address never matches a stale entry. At thread exit the
+`thread_local`'s `Drop` upgrades each `owner`, and only if it is alive releases the pile
+(`in_use = false`): a dead scheme's freed pile is never written. Dead entries are pruned on
+lookup.
+
+**Hours:** L28 1.5 → 2 h (D1), L30 3 → 3.5 h (D8), L33 3.5 → 4 h (D4); C4 24 → **25.5 h**.
+
+# Decided for L33 (2026-11-26): who owns the executor
+
+- **`Inner` holds `executor: Option<Arc<dyn Executor>>`.** `None` = inline (`Domain::new`).
+- **`Domain::with_offload(scheme)`** creates a private `ThreadExecutor` as the default.
+- **`Domain::with_executor(scheme, shared: Arc<dyn Executor>)`** lets several domains share
+  one executor.
+- **Reason:** `Executor` is a trait the application provides, and a `Box` would stop one
+  executor from serving many domains; an `Arc` costs nothing per round (cloned once, at
+  construction).
+- **Consequences:**
+  - The executor thread stops when the **last** `Arc` drops. That drop can happen on the
+    executor thread itself (it ran the last round of a dying domain), so its `Drop` must not
+    join its own thread.
+  - A shared executor needs **per-domain tick registration** (a `Weak` per domain, dead ones
+    removed) — L31's open question, below.
+  - `OffloadedRound` still holds a `Weak` to `Inner`, so a dead domain's queued rounds do
+    nothing when they run.
+
+# Decided for L33 (2026-11-26, from side questions): the offload path, reviewed
+
+1. **`OffloadedRound::run(self)` returns `()`**; `job: Box<dyn FnOnce() + Send>`. The job
+   `dispatch` builds holds `Arc::downgrade(&self.inner)`. It does `upgrade()` (dead domain →
+   return), then `flatten::run_or_defer(… run_round(round) …)`, then
+   `backlog.fetch_sub(1, Relaxed)`, then handles the failures itself. Reason: with offload
+   the retiring thread has already returned, and the executor is application code that
+   knows nothing about schemes; `Failed` is `pub(crate)` and cannot appear in a public
+   signature. *Review:* the upgraded `Arc` may be the last strong one, so `Inner` — and a
+   private `ThreadExecutor` — may drop **on the executor thread**: the "never join its own
+   thread" case.
+2. **One failure-policy function in `Domain`** (count in the `Trigger`'s `failed` counter /
+   own a new round / re-raise — still to decide), called from the inline path and from the
+   offload job. *Review:* re-raise must not happen on the executor thread — it would kill
+   the thread and the channel for every domain sharing it.
+3. **The backlog counter lives in `Inner`**: `dispatch` adds 1 before `execute`, the job
+   subtracts 1; the executor never touches it, so a custom executor gets it for free.
+   `Relaxed` (a diagnostic; `cleanup` waits on `owned_rounds`). *Review — gap:* a round
+   handed over but **never run** (the executor has shut down and its send fails, or a
+   custom executor drops it) leaves the backlog and `owned_rounds` at +1, so `cleanup()`
+   waits for ever. To decide: an `OffloadedRound` dropped without running ends its round
+   (or runs it inline) in its `Drop`.
+4. **The executor thread uses the flattener too** (L27): the job calls `run_or_defer`.
+   **Gap, to decide:** a round owned inside a round on the executor thread goes
+   `reclaim → retire → dispatch → offload`, so the executor sends to its own channel —
+   harmless with unbounded `mpsc`, a deadlock with the planned bounded channel. L27's rule
+   was "check in-round before offloading", but `in_round()` is private now. *Review of the
+   options:*
+   - (a) `dispatch` always goes through `run_or_defer` and decides offload inside the job —
+     **does not work**: inside any job the flag is already true (the top-level job too), so
+     the job cannot tell a nested round from a top-level one, and still offloads to itself.
+   - (b) `in_round()` becomes `pub(crate)` for `dispatch` only — works (L27's rule).
+   - (c) `flatten::try_defer(job) -> Option<job>`: inside a round it queues `job` and returns
+     `None`; otherwise it hands `job` back, and `dispatch` offloads it or runs it with
+     `run_or_defer`. Works and keeps the flag private: a job handed back proves this thread
+     is not in a round. (Teacher's preference.)
+
+# Open for L31 (2026-11-26): the tick with a shared executor
+
+With `with_executor`, one executor serves many domains, so "on timeout, tick the domain"
+becomes "tick every live domain registered with this executor". Proposed shape: the
+executor keeps a list of `Weak` tick handles, one per domain, registered by
+`with_offload` / `with_executor`; on each timeout it upgrades each one, ticks the live
+ones and removes the dead ones. To decide in L31: whether registration is part of the
+`Executor` trait (every executor must support it) or only of `ThreadExecutor` (a custom
+executor then has no deadline), and how often a shared executor ticks if domains want
+different periods.
+
+*From side questions (2026-11-26), reviewed:* the plan was to register the tick with
+`Arc::new_cyclic` in `with_offload` / `with_executor`, to have the domain's `Weak` before
+`Inner` exists. **Review: a race.** Inside `new_cyclic`'s closure the `Weak` cannot be
+upgraded yet; a shared executor's thread that ticks at that moment sees a dead domain,
+removes it, and that domain is never ticked. Fix: register **after** `Arc::new` returns,
+with `Arc::downgrade(&inner)`. `Inner` needs no `Weak` of its own during construction (the
+executor is passed in, or created before `Inner`), so `new_cyclic` is not needed. How the
+tick is registered (`register_tick`, the handle type) stays open.
 
 # Open (2026-11-15): a panic inside a round — come back when the orchestration exists
 

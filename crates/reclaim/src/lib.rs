@@ -7,15 +7,16 @@ mod root;
 #[allow(unused_imports)]
 mod sync;
 
-#[cfg(test)]
-mod test_support;
-mod registry;
-mod trigger;
 mod clock;
 mod executor;
 mod flatten;
+mod registry;
+#[cfg(test)]
+mod test_support;
+mod trigger;
 
 pub use domain::*;
+pub use executor::*;
 pub use guard::*;
 pub use leak::*;
 pub use reclaimer::*;

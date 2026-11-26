@@ -154,7 +154,7 @@ two sections after this one.
 
 *2026-11-06: C3's thread-exit hand-back moved to C6, its only user (`plan/reclaim_c3.md`, L21 Q3): C3 4.5 → 4 h, C6 23 → 23.5 h. The total does not change.*
 
-*2026-11-15: C4 grew from 15 h (+ ≈ 4 h modeling) to **24 h** with modeling (`plan/reclaim_c4.md`): +1 h trigger bench, +0.5 h `Executor` trait, +3 h per-thread piles, +0.5 h inline dispatch in `Domain` (L29's bench showed the shared count and the clock cost 10–40× the push).*
+*2026-11-15: C4 grew from 15 h (+ ≈ 4 h modeling) to **26.5 h** with modeling (`plan/reclaim_c4.md`): +1 h trigger bench, +0.5 h `Executor` trait, +3 h per-thread piles, +0.5 h inline dispatch in `Domain`, +1.5 h panic safety, abandoned rounds and thread-exit hand-back (L29's bench showed the shared count and the clock cost 10–40× the push).*
 
 Three things this ordering buys that a different one would not:
 

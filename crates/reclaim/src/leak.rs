@@ -30,8 +30,9 @@ unsafe impl Reclaimer for Leak {
         LeakGuard {}
     }
 
-    unsafe fn retire<T: Retirable>(&self, obj: *mut T) {
+    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round> {
         let _ = obj;
+        None
     }
 
     fn run_round(&self, round: Round) {}

@@ -143,7 +143,7 @@ pub unsafe trait Reclaimer {
     /// - no new reader can get this object's address from any root;
     /// - `obj` is handed to `retire` only once;
     /// - the caller does not use `obj` after this call.
-    unsafe fn retire<T: Retirable>(&self, obj: *mut T);
+    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;
 
     fn run_round(&self, round: Round);
 
