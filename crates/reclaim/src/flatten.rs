@@ -13,12 +13,19 @@
 //! as failed, and the loop goes on. The failures are returned to whoever started the
 //! outer loop, which decides what to do — report them, or start a new round. A failed job
 //! itself cannot run again: it was an `FnOnce` and has been consumed.
+//!
+//! Every access to the two thread-locals uses `try_with`. When a thread exits, Rust drops
+//! its thread-locals in an order nobody controls; a structure kept in a thread-local can
+//! retire objects from its own `Drop` after these two are already gone, and `with` would
+//! then panic inside a thread-local destructor, which aborts the process. With `try_with`,
+//! a missing thread-local means "this thread is exiting": a job runs directly, without
+//! flattening, and a value is handed back.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
+use std::rc::Rc;
 // Under loom, every model thread runs on one OS thread, so std's `thread_local!` would be
 // shared by all of them. loom's version gives each model thread its own.
 #[cfg(loom)]
@@ -29,8 +36,52 @@ thread_local! {
     static DEFERRED: RefCell<VecDeque<Box<dyn FnOnce()>>> = RefCell::new(VecDeque::new());
 }
 
+/// True while this thread is inside a round. False if the flag is already gone (the thread
+/// is exiting): no round of ours is running on it any more.
 fn is_in_round() -> bool {
-    IS_IN_ROUND.with(|flag| flag.get())
+    IS_IN_ROUND.try_with(|flag| flag.get()).unwrap_or(false)
+}
+
+/// Queues `job` behind the current round. If the queue is already gone (the thread is
+/// exiting), gives `job` back instead of losing it.
+fn defer(job: Box<dyn FnOnce()>) -> Result<(), Box<dyn FnOnce()>> {
+    let mut slot = Some(job);
+    match DEFERRED.try_with(|queue| queue.borrow_mut().push_back(slot.take().unwrap())) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(slot.take().unwrap()),
+    }
+}
+
+/// Inside a round: queues `job(value)` to run after it, and returns `None`. Otherwise —
+/// or if the thread is exiting — hands `value` back, so the caller still owns it and can
+/// offload it or run it. A value handed back proves this thread is not in a round.
+///
+/// The value is kept apart from `job` until the last moment: a closure that captured it
+/// could not give it back.
+pub(crate) fn try_defer<T: 'static>(value: T, job: impl FnOnce(T) + 'static) -> Option<T> {
+    if !is_in_round() {
+        return Some(value);
+    }
+    let shared = Rc::new(Cell::new(Some(value)));
+    let in_job = Rc::clone(&shared);
+    let queued = defer(Box::new(move || {
+        if let Some(value) = in_job.take() {
+            job(value)
+        }
+    }));
+    match queued {
+        Ok(()) => None,
+        Err(_) => shared.take(),
+    }
+}
+
+/// Panics if this thread is inside a round: `what` would deadlock there (a `cleanup()`
+/// that waits for rounds, one of which is the round it is running in). Does nothing if
+/// the thread is exiting.
+pub(crate) fn assert_not_in_round(what: &str) {
+    if is_in_round() {
+        panic!("`{what}` called inside a round on this thread: it would wait for itself");
+    }
 }
 
 /// A job that panicked: its panic payload, for whoever decides what happens next.
@@ -46,33 +97,60 @@ pub(crate) struct Failed {
 /// is empty, and returns every job that panicked, in the order they ran. The caller never
 /// checks anything first, so it cannot nest rounds by forgetting to.
 ///
+/// If the thread is exiting (the thread-locals are gone), `job` runs directly, without
+/// flattening, and its panic, if any, is returned.
+///
 /// Returns an empty `Vec` (no allocation) when nothing panicked.
 #[must_use = "a failed round must be reported or retried, not dropped silently"]
 pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>) -> Vec<Failed> {
+    let mut failed = Vec::new();
+
     if is_in_round() {
-        DEFERRED.with(|queue| queue.borrow_mut().push_back(job));
-        return Vec::new();
+        return match defer(job) {
+            Ok(()) => failed,
+            // The flag is there but the queue is gone: run it now rather than lose it.
+            Err(job) => {
+                run_caught(job, &mut failed);
+                failed
+            }
+        };
     }
 
-    IS_IN_ROUND.with(|flag| flag.set(true));
+    if IS_IN_ROUND.try_with(|flag| flag.set(true)).is_err() {
+        // The thread is exiting: no flag, no queue. Run the job directly.
+        run_caught(job, &mut failed);
+        return failed;
+    }
     let _clear = ClearOnExit;
 
-    let mut failed = Vec::new();
     let mut next = Some(job);
     while let Some(job) = next {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(job)) {
-            failed.push(Failed { payload });
-        }
-        next = DEFERRED.with(|queue| queue.borrow_mut().pop_front());
+        run_caught(job, &mut failed);
+        // Let go of the queue before the next job runs: the job may call
+        // `run_or_defer`, which borrows the queue again.
+        next = DEFERRED
+            .try_with(|queue| queue.borrow_mut().pop_front())
+            .ok()
+            .flatten();
     }
     failed
+}
+
+/// Runs one job, recording its panic instead of letting it unwind.
+fn run_caught(job: Box<dyn FnOnce()>, failed: &mut Vec<Failed>) {
+    // AssertUnwindSafe: after a panic only the queue and the flag are touched again, and
+    // both are consistent between jobs (no borrow is held while a job runs).
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(job)) {
+        failed.push(Failed { payload });
+    }
 }
 
 struct ClearOnExit;
 
 impl Drop for ClearOnExit {
     fn drop(&mut self) {
-        IS_IN_ROUND.with(|flag| flag.set(false));
+        // Clears the flag when `run_or_defer` returns, also when something panics.
+        let _ = IS_IN_ROUND.try_with(|flag| flag.set(false));
     }
 }
 
@@ -163,7 +241,10 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].payload.downcast_ref::<&str>(), Some(&"boom"));
         assert!(!is_in_round(), "the flag is off after a panic");
-        assert!(run_or_defer(Box::new(|| {})).is_empty(), "the next round runs normally");
+        assert!(
+            run_or_defer(Box::new(|| {})).is_empty(),
+            "the next round runs normally"
+        );
     }
 
     #[test]
@@ -177,7 +258,116 @@ mod tests {
             r.set(Some(inner.len()));
         }));
 
-        assert_eq!(inner_result.get(), Some(0), "the inner call returned an empty Vec");
+        assert_eq!(
+            inner_result.get(),
+            Some(0),
+            "the inner call returned an empty Vec"
+        );
         assert_eq!(failed.len(), 1, "the outer call reported the failure");
+    }
+
+    // ---- try_defer, assert_not_in_round (L33 / A3)
+
+    #[test]
+    fn try_defer_outside_a_round_hands_the_value_back() {
+        let ran = Rc::new(Cell::new(false));
+
+        let r = ran.clone();
+        let back = super::try_defer(7, move |_| r.set(true));
+
+        assert_eq!(back, Some(7));
+        assert!(!ran.get(), "the job is dropped, never called");
+    }
+
+    #[test]
+    fn try_defer_inside_a_round_queues_the_job_with_its_value() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+
+        let l = log.clone();
+        let failed = run_or_defer(Box::new(move || {
+            let l2 = l.clone();
+            let back = super::try_defer(7, move |v| l2.borrow_mut().push(v));
+            assert!(
+                back.is_none(),
+                "inside a round: queued, nothing handed back"
+            );
+            l.borrow_mut().push(0); // the outer round finishes first
+        }));
+
+        assert!(failed.is_empty());
+        assert_eq!(
+            *log.borrow(),
+            [0, 7],
+            "the queued job ran after, with the value"
+        );
+    }
+
+    #[test]
+    fn assert_not_in_round_passes_outside_and_panics_inside() {
+        super::assert_not_in_round("cleanup"); // outside: nothing happens
+
+        let failed = run_or_defer(Box::new(|| super::assert_not_in_round("cleanup")));
+
+        assert_eq!(failed.len(), 1);
+        let message = failed[0].payload.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("`cleanup` called inside a round"),
+            "{message}"
+        );
+        assert!(!is_in_round());
+    }
+
+    /// A value kept in a thread-local whose `Drop` uses the flattener: what a structure
+    /// kept in a thread-local does when it retires objects as the thread exits.
+    struct UsesFlattenOnDrop(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for UsesFlattenOnDrop {
+        fn drop(&mut self) {
+            let ran = self.0.clone();
+            let failed = run_or_defer(Box::new(move || {
+                ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+            assert!(failed.is_empty());
+            let back = super::try_defer(5, |_| {});
+            assert_eq!(
+                back,
+                Some(5),
+                "not in a round (or exiting): the value comes back"
+            );
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    thread_local! {
+        static AT_EXIT: RefCell<Option<UsesFlattenOnDrop>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn using_the_flattener_while_the_thread_exits_does_not_abort() {
+        // Destruction order of thread-locals is up to the platform. This thread touches
+        // AT_EXIT first and the flattener's thread-locals last, so where they are dropped
+        // in reverse order (the usual case), the flattener's are gone by the time AT_EXIT
+        // drops — and the try_with fallbacks are what run.
+        //
+        // Only DEFERRED can be gone: IS_IN_ROUND is a Cell<bool>, which has no destructor,
+        // so it stays readable while the thread exits.
+        //
+        // Negative control (run 2026-11-27, macOS): pop DEFERRED with `with` instead of
+        // `try_with` in run_or_defer — the process aborts with "thread local panicked on
+        // drop, aborting".
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let r = ran.clone();
+        std::thread::spawn(move || {
+            AT_EXIT.with(|slot| *slot.borrow_mut() = Some(UsesFlattenOnDrop(r)));
+            let failed = run_or_defer(Box::new(|| {})); // registers the flattener's thread-locals
+            assert!(failed.is_empty());
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "the job ran, the drop finished"
+        );
     }
 }
