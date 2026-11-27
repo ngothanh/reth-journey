@@ -35,7 +35,17 @@ unsafe impl Reclaimer for Leak {
         None
     }
 
-    fn run_round(&self, round: Round) {}
+    fn tick(&self) -> Option<Round> {
+        None
+    }
+
+    fn run_round(&self, round: Round) {
+        unreachable!()
+    }
+
+    fn abandon_round(&self, round: Round) {
+        unreachable!()
+    }
 
     fn take_round_now(&self) -> Option<Round> {
         None

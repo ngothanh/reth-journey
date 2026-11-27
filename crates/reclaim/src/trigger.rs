@@ -38,7 +38,12 @@ impl Trigger {
         }
     }
 
-    pub(crate) fn on_retire(&self, num: isize, threshold: isize, now: impl FnOnce() -> u64) -> Option<Round> {
+    pub(crate) fn on_retire(
+        &self,
+        num: isize,
+        threshold: isize,
+        now: impl FnOnce() -> u64,
+    ) -> Option<Round> {
         let mut count = self.count.fetch_add(num, Ordering::Relaxed) + num;
         let threshold = max(THRESHOLD_FLOOR, threshold);
         if count > TOO_LARGE {
@@ -52,7 +57,7 @@ impl Trigger {
             {
                 Ok(_) => {
                     let now = now();
-                    return self.own(count, now);
+                    return Some(self.own(count, now));
                 }
 
                 Err(c) => {
@@ -70,24 +75,15 @@ impl Trigger {
                 .is_ok()
             {
                 let taken = self.count.swap(0, Ordering::Relaxed);
-                if taken <= 0 {
-                    self.count.fetch_add(taken, Ordering::Relaxed);
-                    return None;
-                }
-                return self.own(taken, now);
+                return Some(self.own(taken, now));
             }
         }
 
         None
     }
 
-    pub(crate) fn take_now(&self, now: impl FnOnce() -> u64) -> Option<Round> {
+    pub(crate) fn take_now(&self, now: impl FnOnce() -> u64) -> Round {
         let taken = self.count.swap(0, Ordering::Relaxed);
-        if taken <= 0 {
-            self.count.fetch_add(taken, Ordering::Relaxed);
-            return None;
-        }
-
         let now = now();
         self.own(taken, now)
     }
@@ -101,10 +97,10 @@ impl Trigger {
         self.owned_rounds.load(Ordering::Relaxed)
     }
 
-    fn own(&self, taken: isize, now: u64) -> Option<Round> {
+    fn own(&self, taken: isize, now: u64) -> Round {
         self.due.store(now + self.period, Ordering::Relaxed);
         self.owned_rounds.fetch_add(1, Ordering::Relaxed);
-        Some(Round { taken })
+        Round { taken }
     }
 }
 
@@ -236,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn a_time_owner_with_nothing_to_take_gives_the_count_back() {
+    fn a_time_round_runs_even_when_the_count_is_not_positive() {
         //given: −2, two late `+1`s still to land
         let trigger = Trigger::new(PERIOD_NS);
         let due = trigger.due.load(Ordering::Relaxed);
@@ -245,10 +241,27 @@ mod tests {
         //when: a retire past the due time owns the time round, but there is nothing to free
         let round = trigger.on_retire(1, THRESHOLD_FLOOR, || due + 1);
 
-        //then: no round, and exactly −2 + 1 = −1 is left
-        assert!(round.is_none());
-        assert_eq!(trigger.count.load(Ordering::Relaxed), -1);
-        assert_eq!(trigger.owned_rounds(), 0);
+        //then
+        assert!(round.is_some());
+        assert_eq!(trigger.count.load(Ordering::Relaxed), 0);
+        assert_eq!(trigger.owned_rounds(), 1);
+    }
+
+    #[test]
+    fn take_now_always_return_a_round() {
+        //given
+        let trigger = Trigger::new(PERIOD_NS);
+        let due = trigger.due.load(Ordering::Relaxed);
+        trigger.count.store(0, Ordering::Relaxed);
+
+        //when
+        let round = trigger.take_now(|| due + 1);
+        //then
+        assert_eq!(round.taken, 0);
+        assert_eq!(trigger.owned_rounds.load(Ordering::Relaxed), 1);
+        trigger.end_round(round, 0);
+        assert_eq!(trigger.owned_rounds.load(Ordering::Relaxed), 0);
+        assert_eq!(trigger.count.load(Ordering::Relaxed), 0);
     }
 }
 

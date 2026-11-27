@@ -311,6 +311,15 @@ meets this cycle (its queue and channel crates depend on `crossbeam-utils` only,
   `cleanup()` waits for
 - **Est**: 1.5 h
 
+# Build order (2026-11-27): components first, then the connection
+
+The learner chose to finish each component on its own, tested with fakes, before `Domain`
+connects them. The lesson rows below (L28–L35) keep their content; the order and status now
+live in `plan/reclaim_c4_sketch.md`, "Order to build in": A1–A7 (trigger tests, `free_all`
+tests, `flatten` additions, executor tests, `thread_piles`, `RoundReport`, `FreeAll`), then
+B1–B7 (`Domain`: fields and constructors, inline dispatch, nested, offload, tick, `cleanup`,
+teardown + `global`). ≈ 16 h left.
+
 # Design pass (2026-11-26) — all nine items approved
 
 A full walk of every path (inline, nested, offload, tick, cleanup, panic, thread exit,
@@ -347,6 +356,9 @@ recorded elsewhere in this file; the sections it closes stay below as history.
 - *Level 2, the round:* a scheme's `run_round` calls `trigger.end_round(round, freed)`
   **first**, then, if `free_all` reported a panic, re-raises it with `resume_unwind`. No
   guard needed: nothing else in a round can panic (the scan is the crate's own code).
+  *(Revised 2026-11-27, learner: `run_round` returns `RoundReport { panicked, first_panic }`
+  instead of re-raising, so the domain can count failed reclaims, not only failed rounds;
+  `Inner` gains `failed_reclaims`. See the sketch's changelog.)*
 - *Level 3, the flattener:* unchanged — catches it, records a `Failed`, keeps draining.
 - **No automatic re-run.** Level 1 already freed everything except the bad object.
 

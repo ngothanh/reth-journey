@@ -80,7 +80,7 @@ pub mod bench_internals {
         /// The same promises as the crate's `RetiredList::free_all`.
         pub unsafe fn free_all(link: *mut RetireLink) {
             // SAFETY: the caller keeps `free_all`'s promises.
-            unsafe { crate::retire::RetiredList::free_all(link) }
+            let _ = unsafe { crate::retire::RetiredList::free_all(link) };
         }
     }
 

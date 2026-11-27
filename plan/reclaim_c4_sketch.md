@@ -15,6 +15,9 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-11-27 | "Order to build in" replaced: components first (A1–A7), then the connection in `Domain` (B1–B7) | order table | learner |
+| 2026-11-27 | §9 comment on `OffloadedJob::run`: `handle_failures` → `run_caught` (leftover from design-pass item 2) | §9 | learner |
+| 2026-11-27 | **`RoundReport`**: `run_round` returns `RoundReport { panicked, first_panic }` instead of re-raising (replaces D1 level 2's `resume_unwind`); `free_all` returns `(freed, panicked, first_panic)` and drops later payloads under `catch_unwind`; `Inner` gains `failed_reclaims` | §3, §5, §6, §7, tests, docs | learner |
 | 2026-11-26 | **Design pass, items 1–9** (all approved): `try_defer` hands back the value; each job records its own failure, re-raise only in `cleanup`; time and `take_now` rounds always run; `cleanup` inside a round panics; `try_with` fallbacks at thread exit (orphan pile); C5 guards hold an `Arc`; visibility fixes; `backlog_warnings`; `panic = "abort"` note | §4, §7–§10, tests, docs | learner approved all |
 | 2026-11-26 | `ThreadExecutor.ticks`: `Mutex<Vec<Weak<dyn Tick>>>` → `Arc<Mutex<…>>` (the thread and `add_tick` share it); `spawn` ticks on a deadline, not only on timeout | §9 | teacher proposed, learner approved |
 | 2026-11-26 | `OffloadedRound` holds `Box<dyn OffloadedJob>` (`run` / `abandon`) instead of `FnOnce(Run)` | §7, §9 | learner |
@@ -24,10 +27,37 @@ change is one line here, newest first.
 | 2026-11-15 | Flattener: one entry point `run_or_defer`, returns `Vec<Failed>` | §8 | learner |
 | 2026-11-15 | Per-thread piles; count every 20 retires; deadline moved to the executor | §6, §10 | learner (after the L29 bench) |
 
-## Order to build in
+## Order to build in — components first, then the connection (2026-11-27)
 
-| Step | Lesson | Files | Done when |
-|---|---|---|---|
+**Phase A — each component on its own**, tested with fakes, no `Domain`:
+
+| # | Component | Work | Done when | Est |
+|---|---|---|---|---:|
+| ✅ | `trigger` (L29), `flatten` `run_or_defer` (L32), `executor` code | — | built and tested (executor: code only) | — |
+| A1 | `trigger` | test: `take_now` with count 0 returns a round; settle `take_now`'s return type (`Option<Round>` now, `Round` in §4) | test green | 0.25 h |
+| A2 | `retire` | tests: a panic mid-chain; a second payload whose `Drop` panics | std + Miri green; negative control red | 0.5 h |
+| A3 | `flatten` | `try_defer<T>`, `assert_not_in_round`, `try_with` fallbacks | their tests green | 1 h |
+| A4 | `executor` | visibility (item 7); tests with a fake `OffloadedJob` and a fake `Tick` | run on another thread; failed send / drop → abandon; ticks on poll and under a steady stream; dead tick removed; `Drop` joins; `Drop` on its own thread returns | 1.5 h |
+| A5 | `thread_piles` | the whole component (§10: D7, D8, item 5) | loom push vs take; exited thread's pile reused; Miri dead-scheme exit; orphan pile at thread exit | 3.5 h |
+| A6 | `reclaimer` + `leak` | `RoundReport`; `run_round → RoundReport` | builds | 0.5 h |
+| A7 | `FreeAll` + `ChainNode` | the test scheme on `trigger` + `thread_piles` + `free_all` | called directly: round at threshold, report, tick, abandon, take_round_now | 1 h |
+
+**Phase B — the core connection, in `Domain`:**
+
+| # | Work | Done when | Est |
+|---|---|---|---:|
+| B1 | `Inner` fields (`Arc<dyn Executor>`), `new` / `with_offload` / `with_executor`, tick registration | builds; `with_executor` shares one thread | 0.75 h |
+| B2 | inline `dispatch`, `run_caught`, `record_failure` | 1,000 retires → 1,000 drops; a panic charged to its own domain | 1 h |
+| B3 | nested rounds (`try_defer`) | 10,000-long `ChainNode` chain, one round deep | 0.75 h |
+| B4 | offload `dispatch`, `RoundJob` | same drops on another thread; no self-send; `backlog_warnings`; abandoned round restores the count | 1.5 h |
+| B5 | `impl Tick for Inner` | slow retirer freed within period + poll; two domains share one executor | 1 h |
+| B6 | `cleanup()` | loom `owned_rounds` Release/Acquire; stored panic re-raised; inside a round → panics | 2 h |
+| B7 | teardown, `global()`, too-large warning, journal | Miri no leaks; same `global()` twice | 2 h |
+
+≈ 8 h (A) + ≈ 9 h (B), ≈ 16 h left. The test table below still lists tests by the old
+lesson numbers; each test belongs to the row above that builds its component.
+
+---|---|---|---|
 | ✅ | L29 | `trigger.rs`, `clock.rs`, `benches/trigger.rs` | count + time tests, loom "one owner", bench recorded |
 | ✅ | L32 | `flatten.rs` | depth 1 on 10,000; FIFO; defer-more; panic recorded; inner call empty |
 | 1 | L28 | `trigger.rs` (time and `take_now` rounds always run — pass item 3), `retire.rs` (`free_all` panic-safe, D1), `reclaimer.rs` (`retire → Option<Round>`, `tick`, `abandon_round`), `leak.rs`, `test_support.rs` (`FreeAll`, one shared pile), `domain.rs` (`retire` runs the round inline) | 1,000 retires → 1,000 drops; 999 → 0; old tests green (one L29 test updated) |
@@ -57,10 +87,12 @@ pub(crate) fn now_ns() -> u64;      // OnceLock<Instant> for the start
 ## 3. `retire.rs` — `free_all` becomes panic-safe (L28, D1 level 1)
 
 ```rust
-pub(crate) unsafe fn free_all(link: *mut RetireLink) -> (usize, Option<Box<dyn Any + Send>>);
+pub(crate) unsafe fn free_all(link: *mut RetireLink)
+    -> (usize /* freed */, usize /* panicked */, Option<Box<dyn Any + Send>> /* first panic */);
 // every `reclaim` runs under catch_unwind; a panic does not stop the loop, so the rest of
-// the chain is never leaked. Returns how many it freed (the panicking object counts: its
-// state is unknown, it cannot be retried) and the first panic, if any.
+// the chain is never leaked. A panicking object counts as freed (its state is unknown, it
+// cannot be retried). Later payloads are dropped under catch_unwind too: a payload's own
+// Drop may panic, and must not escape mid-loop.
 ```
 
 ## 4. `trigger.rs` ✅ (L29)
@@ -106,6 +138,12 @@ impl Trigger {
 ```rust
 pub use crate::trigger::Round;
 
+/// What a round reports back instead of unwinding (2026-11-27).
+pub struct RoundReport {
+    pub panicked: usize,                               // reclaims that panicked in this round
+    pub first_panic: Option<Box<dyn Any + Send>>,      // the first one's payload
+}
+
 pub unsafe trait Reclaimer {
     type Guard: Guard;
     fn guard(&self) -> Self::Guard;
@@ -114,8 +152,9 @@ pub unsafe trait Reclaimer {
     /// # Safety — unchanged (Rule 1, once, not used after)
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;   // was ()
 
-    /// Runs a round the caller owns. end_round FIRST, then re-raise a reclaim's panic (D1).
-    fn run_round(&self, round: Round);                  // ✅ declared
+    /// Runs a round the caller owns: frees, calls end_round, and RETURNS what panicked —
+    /// it does not re-raise (D1 level 2, revised 2026-11-27).
+    fn run_round(&self, round: Round) -> RoundReport;   // was -> () (declared)
     /// D5: the deadline without a retire — trigger.on_retire(0, threshold, now_ns).
     fn tick(&self) -> Option<Round>;
     /// D4: a round handed to an executor that never ran — trigger.end_round(round, 0).
@@ -146,10 +185,10 @@ unsafe impl Reclaimer for FreeAll {
         // L28: pile.push(obj), THEN trigger.on_retire(1, threshold, now_ns)   — push first
         // L30: let n = piles.mine().push(obj)?; trigger.on_retire(n, threshold, now_ns)
     }
-    fn run_round(&self, round: Round) {
-        // let (freed, panic) = free_all(take every pile);
-        // trigger.end_round(round, freed);                 // D1 level 2: ALWAYS first
-        // if let Some(p) = panic { resume_unwind(p) }       // then re-raise
+    fn run_round(&self, round: Round) -> RoundReport {
+        // let (freed, panicked, first_panic) = free_all(take every pile);
+        // trigger.end_round(round, freed);
+        // RoundReport { panicked, first_panic }             // no re-raise
     }
     fn tick(&self) -> Option<Round> { /* trigger.on_retire(0, threshold, now_ns) */ }
     fn abandon_round(&self, round: Round) { /* trigger.end_round(round, 0) */ }
@@ -177,7 +216,8 @@ struct Inner<R> {
     executor: Option<Arc<dyn Executor>>,                 // None = inline; Arc = shareable
     backlog: AtomicUsize,                                // offloaded, not yet run
     backlog_warnings: AtomicUsize,                       // item 8: times backlog went above 10
-    failed_rounds: AtomicUsize,                          // D2: this domain's rounds that panicked
+    failed_rounds: AtomicUsize,                          // D2: rounds with ≥ 1 panic
+    failed_reclaims: AtomicUsize,                        // 2026-11-27: reclaims that panicked
     first_failure: Mutex<Option<Box<dyn Any + Send>>>,   // D2 + item 2: both paths; cleanup re-raises
 }
 
@@ -202,6 +242,7 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     // both: executor.add_tick(Arc::downgrade(&inner)) AFTER Arc::new returns — not inside
     // Arc::new_cyclic (a tick during construction would see the domain as dead) (D5)
     pub fn failed_rounds(&self) -> usize;                               // D2
+    pub fn failed_reclaims(&self) -> usize;                             // 2026-11-27
 
     pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {           // ✅ exists, L28:
         // debug root check (C1)
@@ -239,16 +280,17 @@ impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
     /// Item 2: runs one round and charges a panic to THIS domain, whichever thread's
     /// flatten loop runs it (a round of domain Y can be queued in domain X's loop).
     fn run_caught(&self, round: Round) {
-        // if let Err(p) = catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
-        //     self.record_failure(p)
+        // match catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
+        //     Ok(report) => self.record_failure(report.panicked, report.first_panic),
+        //     Err(p)     => self.record_failure(1, Some(p)),   // a bug in the scheme itself
         // }
     }
 
-    /// D2 as revised by item 2 — the one failure policy, the same on every path:
-    /// failed_rounds += 1; keep the payload in first_failure if it is empty. No immediate
-    /// re-raise (not inline, never on the executor thread); cleanup() re-raises it.
-    /// No automatic re-run (D1 already freed everything except the bad object).
-    fn record_failure(&self, payload: Box<dyn Any + Send>);
+    /// D2 as revised by item 2 and 2026-11-27 — the one failure policy, every path:
+    /// if panicked > 0: failed_rounds += 1, failed_reclaims += panicked, and keep the payload
+    /// in first_failure if it is empty. No immediate re-raise (not inline, never on the
+    /// executor thread); cleanup() re-raises it. No automatic re-run.
+    fn record_failure(&self, panicked: usize, payload: Option<Box<dyn Any + Send>>);
 }
 
 impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
@@ -317,7 +359,7 @@ pub trait Tick: Send + Sync { fn tick(&self); }
 /// One owned round with two exits (D4). Crate-private: only a domain builds one.
 /// One owner of the `Round`; exactly one of the two methods ever runs.
 pub(crate) trait OffloadedJob: Send {
-    fn run(self: Box<Self>);        // run_or_defer(run_round) · backlog − 1 · handle_failures
+    fn run(self: Box<Self>);        // run_or_defer(run_caught) · backlog − 1
     fn abandon(self: Box<Self>);    // abandon_round (count restored) · backlog − 1
 }
 
@@ -413,7 +455,8 @@ struct Entry { id: u64, owner: Weak<ThreadPiles>, pile: *const ThreadPile }
 | ✅ L29 | bench: per object / per chain / clock / control | bench | — (recorded in `benches/trigger.rs`) |
 | ✅ L32 | depth 1 on a 10,000 chain; FIFO; defer-more; `[A, panic, B]`; inner call empty | std + Miri | direct call → depth 10,001 |
 | L28 | 1,000 retires through `Domain<FreeAll>` → 1,000 drops; 999 → 0 | std | `Domain::retire` ignores the round → 0 drops |
-| L28 | a panicking `reclaim` in the middle of a chain → every other object freed; the count restored | std | `free_all` without catch_unwind → leak (Miri) |
+| L28 | a panicking `reclaim` in the middle of a chain → every other object freed; the count restored; the report says `panicked == 1` with the payload | std | `free_all` without catch_unwind → leak (Miri) |
+| L28 | two panicking `reclaim`s, the second payload's `Drop` panics → the rest of the chain still freed; `panicked == 2` | std + Miri | later payload dropped outside catch_unwind → leak |
 | L30 | owner pushes while a round takes → nothing lost | loom | owner push with a plain store → a lost object |
 | L30 | a thread retires 10 and exits → the next round frees them; a new thread reuses the pile | std | no hand-back → a new pile per thread |
 | L30 | a scheme dropped before a thread exits → that thread's exit writes nothing | Miri | no `Weak` check → use-after-free |
@@ -424,7 +467,7 @@ struct Entry { id: u64, owner: Weak<ThreadPiles>, pile: *const ThreadPile }
 | L33 | same drops with `new` and `with_offload`; the dropping thread differs | std | — |
 | L33 | a round owned inside a round on the executor thread → queued, not sent | std | `dispatch` without `try_defer` → sent to its own channel |
 | L33 | 11 rounds sent to a blocked executor → `backlog_warnings == 1` | std | — |
-| L33 | X's round frees an object that retires into Y, whose round panics → Y's `failed_rounds == 1`, X's 0 | std | failures returned to the outer caller → charged to X (item 2) |
+| L33 | X's round frees an object that retires into Y, whose round panics → Y's `failed_rounds == 1` and `failed_reclaims == 1`, X's 0 | std | failures returned to the outer caller → charged to X (item 2) |
 | L34 | `cleanup()` called inside a round → panics with a clear message | std | no assert → deadlock (test times out) (item 4) |
 | L33 | an `OffloadedRound` dropped unrun → count restored, `rounds_in_progress` 0 | std | empty `Drop` → `cleanup` never returns (test times out) |
 | L33 | drop the domain → the executor thread exits (joined) | std | executor holds an `Arc` → never exits |
@@ -443,8 +486,9 @@ struct Entry { id: u64, owner: Weak<ThreadPiles>, pile: *const ThreadPile }
 - `Domain::global()`: never dropped; `reclaim` side effects of its leftover garbage never run.
 - `FreeAll`: correct only without guards.
 - `Retirable::reclaim`: a panic is caught; the rest of the round still runs; the object that
-  panicked counts as freed; the panic is charged to its own domain (`failed_rounds()`) and
-  re-raised by that domain's next `cleanup()` — on both paths (item 2).
+  panicked counts as freed; the panic is charged to its own domain (`failed_rounds()`,
+  `failed_reclaims()`) and the first one is re-raised by that domain's next `cleanup()` —
+  on both paths (item 2, 2026-11-27).
 - The crate assumes `panic = "unwind"`. With `panic = "abort"` nothing is caught, and a
   panicking `reclaim` ends the process (item 9).
 - `Domain::cleanup()`: must not be called from inside a round (from a `reclaim`); it panics

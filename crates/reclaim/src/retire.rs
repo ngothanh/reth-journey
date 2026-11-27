@@ -3,6 +3,8 @@ use crate::sync::Ordering;
 use crate::sync::UnsafeCell;
 use concurrent_utils::CachePadded;
 use core::ptr::null_mut;
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The link stored inside every retirable object.
 ///
@@ -329,6 +331,12 @@ impl RetiredList {
 
     /// Frees every object in a chain that `take_all` handed out.
     ///
+    /// A `reclaim` that panics does not stop the loop: the panic is caught, that object
+    /// counts as freed (its state is unknown, so it cannot be retried), and the rest of the
+    /// chain is still freed — otherwise every link after it would leak. Returns how many
+    /// objects it freed, how many of their `reclaim`s panicked, and the first panic's
+    /// payload; later payloads are dropped.
+    ///
     /// # Safety
     ///
     /// The caller promises:
@@ -338,7 +346,12 @@ impl RetiredList {
     ///   this call;
     /// - no reader holds any object in the chain anymore, so every one of
     ///   them can be freed now.
-    pub(crate) unsafe fn free_all(mut link: *mut RetireLink) {
+    pub(crate) unsafe fn free_all(
+        mut link: *mut RetireLink,
+    ) -> (usize, usize, Option<Box<dyn Any + Send>>) {
+        let mut freed = 0;
+        let mut panicked = 0;
+        let mut first_panic = None;
         while !link.is_null() {
             // SAFETY: `link` is not null, and it is in the chain the caller
             // owns. Its object is still alive: objects are freed only at the
@@ -373,10 +386,28 @@ impl RetiredList {
             // 3. each link is in the chain once, so each object is freed once;
             // 4. `next` was read above, and `link` is not used after this call
             //    (the link was inside the object, so it is gone now).
-            unsafe { reclaim(obj) }
+            //
+            // AssertUnwindSafe: after a panic, the loop touches only `next`, which was read
+            // before the call, and its own counters — nothing the object could have left
+            // half-changed.
+            let result = catch_unwind(AssertUnwindSafe(|| unsafe { reclaim(obj) }));
+            if let Err(payload) = result {
+                panicked += 1;
+                match first_panic {
+                    None => first_panic = Some(payload),
+                    // A later payload is dropped here. A payload can be any type, and its
+                    // Drop can panic too: drop it under catch_unwind, or that panic would
+                    // escape mid-loop and leak the rest of the chain.
+                    Some(_) => {
+                        let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+                    }
+                }
+            }
+            freed += 1;
 
             link = next;
         }
+        (freed, panicked, first_panic)
     }
 }
 

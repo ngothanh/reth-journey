@@ -145,7 +145,11 @@ pub unsafe trait Reclaimer {
     /// - the caller does not use `obj` after this call.
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;
 
+    fn tick(&self) -> Option<Round>;
+
     fn run_round(&self, round: Round);
+
+    fn abandon_round(&self, round: Round);
 
     fn take_round_now(&self) -> Option<Round>;
 
