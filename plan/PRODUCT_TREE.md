@@ -55,12 +55,18 @@ Each root is a complete system with **one acceptance test that cannot be faked**
 | **P4** | `matching-engine` | Single-node CLOB, HFT-grade | Sustained N msg/s at a **p99 tick-to-trade under a declared budget**, zero allocation in the apply loop | slow → fast |
 | **P5** | `perp-dex-core` | Replicated multi-node perp DEX | **Cluster VOPR** + Byzantine scenario suite pass; every replica replays to bit-identical state | single node → cluster + consensus |
 | **P6** | `llm-serve` | LLM serving stack: inference engine + KV-cache management + cache-aware routing *(added 2026-11-16; grows out of §10's `inference-engine`)* | Serve a real open-weights 1–3B model under a multi-tenant trace: **outputs token-identical to a reference implementation**, at a declared **p99 time-to-first-token and tokens/s**, with a measured prefix-cache hit rate | one request → batched → cached → disaggregated |
+| **P7** | `trust-kernel` | Financial trust kernel: replicated ledger + policy + threshold-signed egress, sitting beneath an untrusted application layer (core banking, payments) *(added 2026-11-27; detail in §12)* | **The Akechi contract (§12) holds across seeded adversarial runs**: with the whole application layer, any f replicas and any t−1 signers compromised, zero egress outside policy; at f+1 the kernel halts before money moves; with a full quorum the loss stays under the declared bound and time-to-halt under the declared budget | one trusted operator → no single trusted party |
 
 Those five axes are exactly the five you named — and they **do not overlap**.
 
 > **P6 is the sixth root, added 2026-11-16** when the plan was diffed against the 65-product research
 > map (§11). It is not a new substrate: almost every crate in it is built on one that P1–P5 already
 > own. §10's gates still decide whether its first sitting competes for hours.
+
+> **P7 is the seventh root, added 2026-11-27** (§12). Like P6 it is not a new substrate: it is P5's
+> replicated state machine with the matching engine swapped for a ledger + policy application, plus an
+> egress boundary that only a threshold of replicas can open. Nine new crates; everything else is
+> consumed from P1–P5.
 
 ---
 
@@ -130,6 +136,20 @@ Every step ends at a concrete, **measurable wall**. That wall is the reason the 
 > **P6 is built in two sittings, like P4.** v0–v0.5 is the §10 artifact and stays governed by §10's
 > gates and conflict rule. v1–v1.5 wait for `radix`, `cache-tiered`, `blockio-direct` and
 > `transport-rdma`, so they run **after P5**.
+
+### P7 — `trust-kernel` *(added 2026-11-27)*
+
+| Step | What you build | The wall |
+|---|---|---|
+| v0 | Single node: `ledger-deterministic` (accounts, transfers, hold / post / void, hash-chained log) + `policy-engine` + signed, idempotent intents; one key signs egress | Whoever owns the node or that key owns the money |
+| v0.5 | `egress-gate` + `threshold-sign`: t-of-n FROST with DKG; each signer replays the log itself and signs only what its own replay authorizes; `ingress-gate` for rail-confirmed credits | All signers still read one log — whoever controls that log decides what they sign |
+| v1 | On `consensus-bft` (N=4, f=1): signers are replicas and sign only committed decisions; `governance` (quorum + timelock + veto) as replicated state; all time comes from consensus | Every replica runs the same binary and nothing outside the cluster checks it — one bug or one bad build is all of them |
+| v1.5 | `watcher` (independent second implementation, halt-only) + `attest` (reproducible build, code-hash registry) + the full `akechi` suite and scorecard | — |
+
+> **Two pieces start before P7's own rung**, because retrofitting them is the expensive path:
+> `ledger-deterministic` is designed with P7's primitives when P5 v0 builds it, and `akechi` starts as
+> adversary hooks in `sim` (before P1 v1) and grows with P5's VOPR and Byzantine suite. P7 itself runs
+> after P5 v1.5.
 
 ---
 
@@ -218,6 +238,8 @@ table with techniques, reference products and hours: §11.
 ```
 P6 llm-serve ✍️          tensor-core · tokenizer-bpe · kv-paged · serve-sched · prefix-cache ·
                          kv-tier · kv-transfer · route-kv-aware · gpu-backend · cluster-sched
+P7 trust-kernel ✍️       policy-engine · threshold-sign (📦 frost) · governance · egress-gate ·
+                         ingress-gate · watcher · attest (📦) · akechi      (added 2026-11-27, §12)
 P5 perp-dex-core         + merkle-jmt ✍️ · consensus-dag ✍️ · replication-chain ✍️
                          + consensus-vsr: Raft profile · consensus-bft: Tendermint profile
                          + query-columnar ✍️ (was in §6, missing from this tree)
@@ -289,6 +311,8 @@ the reason the storage engine comes before the venue, and not the other way roun
 | `quinn` | `p2p` (§11) | QUIC is a spec; the design work is in what rides on it |
 | `cranelift` | `evm-jit` (§11) | A code generator is its own multi-year product; the EVM-specific lowering is the part worth writing |
 | GGUF / safetensors loader | P6 `tensor-core` (§11) | File formats — spec work |
+| `frost-core` / `frost-ed25519` | P7 `threshold-sign` (§12) | Constant-time crypto, same reason as `k256`; the DKG / session / resharing state machine around it is the part worth writing |
+| TEE quote verification, `sigstore` | P7 `attest` (§12) | Attestation formats and signature checks — spec work |
 
 **Deleted, not to be rebuilt:** proc-macro derives, anything serde/ser-de, and pure-format codec
 layers. They served their purpose; see §9.
@@ -384,6 +408,12 @@ bug in the plan.
 | Zero-copy multi-NIC KV transfer, prefill / decode disaggregation | `kv-transfer` (on `transport-rdma`) → P6 v1.5 | NEW — 2026-11 map |
 | Cache-aware request routing with a load cost model | `route-kv-aware` (on `radix`) → P6 v1.5 | NEW — 2026-11 map |
 | Gang scheduling, hierarchical queues, fair share, preemption, bin-packing | `cluster-sched` (on `sim`) | NEW — 2026-11 map |
+| Two-phase transfers (hold / post / void), hash-chained append-only ledger, balance proofs | `ledger-deterministic` → P5, P7 | NEW — 2026-11-27 |
+| Deterministic policy evaluation: limits, velocity windows on consensus time, allowlists | `policy-engine` → P7 | NEW — 2026-11-27 |
+| Threshold signing: DKG, FROST sessions, resharing, identifiable abort | `threshold-sign` (📦 `frost-*`) → `egress-gate` | NEW — 2026-11-27 |
+| Quorum + timelock + veto governance as replicated state | `governance` → P7 | NEW — 2026-11-27 |
+| N-version checking: independent re-implementation of the invariants, halt-only authority | `watcher` → P7 | NEW — 2026-11-27 |
+| Adversarial simulation: Twins, malicious signers, economic drain, blast-radius scoring | `akechi` (on `sim`) → P5, P7 | NEW — 2026-11-27 |
 
 The "From old plan" column points at `reference/WNNN.md` — that is where the depth treatment lives
 (mental model, contract, named pitfalls, paper drill, back-of-envelope cost model). Look it up when you
@@ -444,6 +474,9 @@ Why this order and not another:
   are built against the simulator instead of waiting for it.
 - **P6** follows P4's pattern: v0–v0.5 is §10's `inference-engine` and is scheduled by §10's gates;
   v1–v1.5 run after P5.
+- **P7** (§12) runs after P5 v1.5: it is P5's replicated state machine with a different application
+  on top. Its order against P6 v1–v1.5 is **open** — decide when P5 v1 lands. Two pieces ride earlier
+  rungs: the ledger primitives (P5 v0) and the `akechi` hooks in `sim`.
 
 ### The PR track — visibility as a byproduct, not a second job
 
@@ -567,6 +600,16 @@ same 25–30 h/KLOC rate, made before any paper drill or acceptance test exists 
 rows were re-estimated from ladders. Treat 3770 h as an order of magnitude. The standalone group is a
 backlog drawn from when its product is done, not a calendar commitment — only the first group moves
 the milestone table above, by roughly +1260 h spread across P1–P5.
+
+### P7 `trust-kernel` (added 2026-11-27, detail in §12)
+
+| Group | Scope | Estimate |
+|---|---|---:|
+| P7 `trust-kernel` | nine new crates, the `ledger-deterministic` extension and the kernel assembly | **≈1010 h** |
+
+Committed tree + extensions + P7 ≈ **8800 h**: ~8.5 years at 20 h/wk, ~5.6 at 30 h/wk, ~4.2 at
+40 h/wk. Same softness as the extension table: per-crate guesses with no ladder behind them yet, and
+P7 is security work, where the 1.5–2× bias below applies in full.
 
 ### How much to trust this
 
@@ -777,3 +820,122 @@ the single fused attention kernel — §10's language rule stands.
 
 Hours are rough; see the caveat in §8.
 
+---
+
+## 12. P7: `trust-kernel` (added 2026-11-27)
+
+**What it is.** A financial kernel that sits *under* core banking. The application layer — core
+banking, lending, cards, payment orchestration — is an untrusted client. The kernel's single promise:
+**no one person, machine or credential can move money or change the rules.** People are not removed;
+they move from *operating* the system to *governing* it, and only as a quorum, after a delay.
+
+Open source (Apache-2.0), like every crate here.
+
+### Design decisions from the 2026-11-27 review
+
+The first sketch was a five-layer picture: app → kernel API → validate / policy / ledger / co-sign →
+egress gate → root of trust. The review changed these points:
+
+1. **Signing is not a step of the deterministic state machine.** Threshold signing is interactive and
+   randomized. The state machine commits an *egress authorization*; each signer checks it against its
+   own replica and produces its share outside the apply loop; the finished signature comes back in as
+   an ordinary input.
+2. **Signers are the replicas, and t = 2f+1.** The quorum that orders is the quorum that signs. There
+   is no coordinator to trust.
+3. **The rail's last mile is the real egress boundary.** NAPAS, SWIFT and card networks verify the
+   *rail credential*, not a threshold signature. "Rails only run signed orders" holds only where the
+   rail credential sits in an HSM whose own policy demands the kernel's signature, or where the rail
+   verifies signatures natively (on-chain). `egress-gate` states which, per rail; anywhere else the
+   adapter is inside the trusted base and the docs say so.
+4. **Ingress was missing.** A forged inbound credit becomes a legitimate outbound payment.
+   `ingress-gate`: credits enter only as rail-confirmed observations agreed by a quorum of independent
+   observers; unconfirmed funds stay on hold.
+5. **Intents are authenticated to the end customer where the product allows it** (the customer's own
+   key, verified by the kernel). Then a fully compromised application layer cannot forge a customer
+   transfer. Where that is not possible, policy limits are the only bound, and that is declared.
+6. **Time comes from consensus only.** Velocity windows and timelocks never read a wall clock;
+   proposer skew is bounded by the protocol.
+7. **Halting is an attack surface.** "Easy to stop, hard to move" turns one compromised watcher into a
+   denial of service. A halt pauses egress per rail (the ledger keeps accepting), is signed and
+   attributed, and needs a quorum to lift. Safety over liveness is the declared choice.
+8. **BFT assumes independent failures.** One binary, one admin team, one cloud is a common-mode
+   failure that no f covers. Trust domains must differ in operator, infrastructure and keys. A
+   deterministic bug in replica code is outside the BFT model — that is what `watcher` and `akechi`
+   are for.
+9. **Crypto is borrowed (§5).** The bugs that broke deployed threshold signing lived in the
+   implementation of the math. `threshold-sign` hand-writes the DKG / session / resharing state
+   machine and its abort handling over `frost-*`. Schnorr/EdDSA first; threshold ECDSA is borrowed or
+   skipped.
+10. **A TEE is defence in depth, never the root.** Every guarantee must hold with the enclave broken;
+    `attest` only narrows who can run a replica.
+11. **Governance is the residual human vector, on purpose.** Genesis ceremony, membership changes and
+    recovery after a lost quorum are where people still decide. A slow rule change is the strongest
+    attack on this design: timelock, watcher veto and public rule diffs are the answer.
+12. **No personal data in the log.** Append-only plus hash-chained cannot erase. The ledger holds
+    account ids, amounts and commitments; identity stays in the application layer.
+
+### What it does not defend against
+
+Stated in the README, not discovered by a reviewer:
+
+- A customer deceived into authorizing a real transfer. The signature is valid and policy passes.
+- A colluding full quorum. The outcome is a bounded loss and a halt, not zero.
+- A wrong spec: a policy that permits a slow drain is obeyed faithfully.
+
+### Crates
+
+| Crate | Status | What | Learn from | Built on | Rung | h |
+|---|---|---|---|---|---|---:|
+| `ledger-deterministic` | ext | accounts, transfers, hold / post / void, hash-chained log, balance proofs | TigerBeetle | `wal`, `recovery`, `merkle-jmt` | P5 v0 (designed for P7) | 60 |
+| `policy-engine` | new | deterministic evaluator: limits, velocity windows, allowlists; bounded evaluation cost | Cedar, OPA | consensus time | P7 v0 | 100 |
+| `threshold-sign` | new | DKG, FROST signing sessions, resharing, identifiable abort (📦 `frost-*`) | ZF FROST | `p2p`, `sim` | P7 v0.5 | 120 |
+| `egress-gate` | new | rail adapters, per-rail limits, the credential-binding statement of point 3; mock rail first | — | `threshold-sign` | P7 v0.5 | 80 |
+| `ingress-gate` | new | quorum-attested inbound observations, holds on unconfirmed funds | — | `consensus-bft` | P7 v0.5 | 60 |
+| `governance` | new | roles, quorum + timelock + veto, code-hash and policy registry, break-glass | on-chain timelock / multisig designs | `consensus-bft` | P7 v1 | 80 |
+| `watcher` | new | second, independently written check of the ledger invariants; halt-only authority | N-version programming | event stream | P7 v1.5 | 120 |
+| `attest` | new | reproducible build, code-hash check, quote verification (📦) | SLSA, Sigstore | `governance` registry | P7 v1.5 | 40 |
+| `akechi` | new | the adversary harness below | TigerBeetle VOPR, FoundationDB, Twins, Jepsen | `sim`, P5 Byzantine suite, 📦 cargo-fuzz | grows from `sim` onward | 200 |
+| `trust-kernel` | new | assembly: Intent / Query / Event API, proofs, cluster wiring | CometBFT ABCI | `consensus-bft` Tendermint profile | P7 v0 → v1 | 150 |
+| | | | | | **Total** | **1010** |
+
+**Reused untouched from the committed tree:** `concurrent`, `time`, `wal` + `recovery`, `lsm-core`,
+`p2p`, `consensus-bft` (with its ABCI-style boundary — P7 is the second application on it),
+`merkle-jmt`, `sim`, `runtime-thread-per-core`, and Stateright for the model check.
+
+### `akechi` — the layer whose job is to bring the kernel down
+
+Named for the general who was inside the walls. It is built alongside the kernel, not after it, and
+it is published with it.
+
+| Attacker | What it does | Built on |
+|---|---|---|
+| Fault simulation | partitions, crashes, disk corruption, clock skew, one seed | `sim` |
+| Byzantine replicas | equivocation, withheld votes, forged messages, Twins | P5 Byzantine suite |
+| Fuzz + differential | malformed intents and policies; kernel result vs `watcher` result | 📦 cargo-fuzz |
+| Malicious signer | bad shares in DKG and signing, aborts, replays, nonce misuse | `threshold-sign` test parties |
+| Insider / quorum | k approvers compromised; a signer shown one payload and asked to sign another | `governance` |
+| Economic | drain kept just under velocity limits; racing the timelock | `policy-engine` |
+| Supply chain | a replica started from an unregistered build | `attest` |
+| Agent red team | LLM agents given the source and threat model, rewarded for an invariant violation in the simulator | all of the above |
+
+**Invariants checked after every step of every attacker** (the same list `watcher` enforces):
+conservation (entries sum to zero) · no egress without a committed authorization and t shares · hash
+chain unbroken · every transfer inside policy · no rule change without quorum and elapsed timelock.
+
+**The contract** — this table is the threat model and the acceptance test:
+
+| Compromised | Required outcome |
+|---|---|
+| The whole application layer | No money leaves outside policy |
+| ≤ f replicas | Safe and live |
+| f+1 replicas | Halts; no loss |
+| t−1 signers | Cannot sign |
+| The build system | Replicas refuse the unregistered binary |
+| A full quorum | Loss ≤ declared bound; watcher halts within the declared budget |
+
+**Scorecard per run:** blast radius (money out), time to detect, time to halt. Every finding becomes
+a permanent regression seed.
+
+### Open decision
+
+P7 against P6 v1–v1.5 after P5 (§7). Both queue behind P5 and neither blocks the other.
