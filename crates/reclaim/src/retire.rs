@@ -901,6 +901,112 @@ mod tests {
         unsafe { RetiredList::free_all(top) };
         assert_eq!(drops.load(Ordering::Relaxed), 1, "freed once");
     }
+
+    // ---- a `reclaim` that panics (D1 level 1)
+
+    /// An object whose `reclaim` frees it, counts the drop, and then panics if `boom`.
+    struct Bomb {
+        link: RetireLink,
+        boom: Option<fn()>, // what to panic with, if anything
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Bomb {
+        fn raw(boom: Option<fn()>, drops: &Arc<AtomicUsize>) -> *mut Bomb {
+            Box::into_raw(Box::new(Bomb {
+                link: RetireLink::new(),
+                boom,
+                drops: Arc::clone(drops),
+            }))
+        }
+    }
+
+    unsafe impl Retirable for Bomb {
+        fn retire_link(&self) -> &RetireLink {
+            &self.link
+        }
+        unsafe fn reclaim(ptr: *mut Self) {
+            // SAFETY: `ptr` came from `Bomb::raw` (a `Box`), and is freed once.
+            let bomb = unsafe { Box::from_raw(ptr) };
+            bomb.drops.fetch_add(1, Ordering::Relaxed);
+            let boom = bomb.boom;
+            drop(bomb); // freed first: the panic below must not leak the object itself
+            if let Some(boom) = boom {
+                boom();
+            }
+        }
+    }
+
+    fn panics_with_boom() {
+        panic!("boom");
+    }
+
+    /// A panic payload whose own `Drop` panics.
+    struct PanicsOnDrop;
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("the payload panicked while being dropped");
+        }
+    }
+    fn panics_with_a_payload_that_panics_on_drop() {
+        std::panic::panic_any(PanicsOnDrop);
+    }
+
+    #[test]
+    fn a_panic_mid_chain_frees_the_rest() {
+        // Negative control: in `free_all`, call `reclaim(obj)` without catch_unwind — the
+        // panic leaves the loop at the middle object, so the last one is never freed, and
+        // this test fails with that panic instead of reaching its asserts.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let list = RetiredList::new();
+        for boom in [None, Some(panics_with_boom as fn()), None] {
+            unsafe { list.push(Bomb::raw(boom, &drops)) };
+        }
+
+        let (freed, panicked, first_panic) = unsafe { RetiredList::free_all(list.take_all()) };
+
+        assert_eq!(freed, 3, "the panicking object counts as freed");
+        assert_eq!(panicked, 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 3, "every object was freed");
+        let payload = first_panic.expect("the panic is reported");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
+    }
+
+    #[test]
+    fn a_payload_that_panics_on_drop_does_not_stop_the_loop() {
+        // The chain is taken newest first, so the object pushed LAST is freed FIRST.
+        // Freed order: [boom, payload-that-panics-on-drop, ok]. The first payload ("boom")
+        // is kept; the second is dropped inside free_all, and its Drop panics too.
+        //
+        // Negative control: in `free_all`, drop a later payload with a plain
+        // `drop(payload)` — its Drop panics out of the loop, the last object is never
+        // freed, and this test panics instead of asserting.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let list = RetiredList::new();
+        for boom in [
+            None,
+            Some(panics_with_a_payload_that_panics_on_drop as fn()),
+            Some(panics_with_boom as fn()),
+        ] {
+            unsafe { list.push(Bomb::raw(boom, &drops)) };
+        }
+
+        let (freed, panicked, first_panic) = unsafe { RetiredList::free_all(list.take_all()) };
+
+        assert_eq!(freed, 3);
+        assert_eq!(panicked, 2);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            3,
+            "the object after both panics was freed"
+        );
+        let payload = first_panic.expect("the first panic is reported");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"boom"),
+            "the FIRST one is kept"
+        );
+    }
 }
 
 #[cfg(all(test, loom))]
