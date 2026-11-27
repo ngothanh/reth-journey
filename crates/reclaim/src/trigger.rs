@@ -243,12 +243,14 @@ mod tests {
 
         //then
         assert!(round.is_some());
-        assert_eq!(trigger.count.load(Ordering::Relaxed), 0);
-        assert_eq!(trigger.owned_rounds(), 1);
+        let round = round.unwrap();
+        assert_eq!(round.taken, -1);
+        trigger.end_round(round, 0);
+        assert_eq!(trigger.count.load(Ordering::Relaxed), -1);
     }
 
     #[test]
-    fn take_now_always_return_a_round() {
+    fn take_now_always_returns_a_round() {
         //given
         let trigger = Trigger::new(PERIOD_NS);
         let due = trigger.due.load(Ordering::Relaxed);
@@ -262,6 +264,7 @@ mod tests {
         trigger.end_round(round, 0);
         assert_eq!(trigger.owned_rounds.load(Ordering::Relaxed), 0);
         assert_eq!(trigger.count.load(Ordering::Relaxed), 0);
+        assert_eq!(trigger.due.load(Ordering::Relaxed), due + 1 + PERIOD_NS);
     }
 }
 
