@@ -966,3 +966,244 @@ counts rounds from ownership to report, which also covers queued and deferred ro
 
 **Cost** — none in hours. The learner chose to implement L28–L34 in one go from a full
 sketch (`plan/reclaim_c4_sketch.md`).
+
+## Session 2026-11-15 → 2026-11-28 — C4: the parts, built and tested one by one
+
+## 33. The decision costs more than the push (L29)
+
+**First answer** — one shared count, `fetch_add(1)` and a clock read on every retire,
+"because a retire is rare". Learner's prediction: only that chains would be faster.
+
+**What killed it** — the bench (ns per object, whole machine, 8 threads): per-object count
+16.8, per chain of 20 1.16, the clock 36 (and flat from 2 threads — unexplained), the
+no-sharing control 0.30. Deciding *whether* to run a round cost 10–40× the push. The
+surprise: `fetch_add` is not Part 8's one head (≈ 7.5× cheaper — it never fails and
+retries); the clock is the real cost.
+
+**Decided** — each thread pushes onto its **own** pile (uncontended, ≈ Part 8's control);
+the shared count is updated once per 20 pushes; the deadline moves out of `retire` to the
+executor. Rejected, with the reason: folly's shape (count + clock per retire, ≈ 53 ns);
+crossbeam's private 64-object bags (an idle thread's partial bag is invisible to every
+round — exactly the slow retirer the deadline exists for); a timer thread without batching
+(the count stays at 16.8 ns). The count now lags by ≤ 19 per thread; the signed count
+absorbs it, and a round can start slightly late, never wrongly.
+
+## 34. A pile per thread, visible to every round
+
+**Questions the learner asked, in order** — what is `mine()`? why a `Vec`, not a map? why
+an `id` if `ThreadPiles` is "the registry"? what is the orphan for, and is it global? what
+are `in_use` and `since_flush`? why `AtomicIsize`?
+
+**The answers that shaped it**
+- `ThreadPiles` is **one per scheme**, not one registry for all piles. A thread can use
+  several schemes, so its `thread_local` `MINE` holds one `Entry { id, Weak<ThreadPiles>,
+  pile }` per scheme it used. `mine()` finds this thread's pile in this scheme, or claims
+  one. A `Vec`, not a map: a thread uses a handful of schemes, and a scan of a few `u64`s
+  beats hashing on the retire path.
+- The `id` is **not** needed for safety — the teacher first claimed it stops a reused
+  address from matching a stale entry, but the entry's `Weak` already reserves that address.
+  Kept anyway, by the learner's choice: one explicit key is clearer.
+- **The pile belongs to the scheme; the thread only uses it.** A thread that exits or
+  panics loses nothing: its `Entry`'s `Drop` releases the pile (`in_use = false`), only if
+  the `Weak` still upgrades (a dead scheme's freed pile is never written), and the objects
+  stay on it for the next round. Releasing keeps the objects — the reason `ThreadPiles` is
+  not `Registry<P>`, whose `Payload::clear` would empty them.
+- `in_use` is only for reuse; rounds take from every pile regardless. `since_flush` counts
+  pushes not yet in the shared count, and belongs to the pile: a new owner continues from
+  where the dead thread stopped, so the count catches up exactly, late.
+- **The orphan pile** — one per scheme, shared by its threads, never claimed or released —
+  exists for one moment: a retire during thread exit, after `MINE` is already destroyed.
+  `mine()` cannot remember a newly claimed pile then, and a pile claimed without being
+  remembered would stay "in use" forever. Per scheme, not global: only the scheme that
+  retired an object knows which readers may hold it.
+- `since_flush` is signed to match the count it feeds (`on_retire(num: isize)`), and so a
+  bug reads `-19` instead of wrapping to 1.8 × 10¹⁹ and flushing on every push.
+
+## 35. A round inside a round, and a thread that is exiting
+
+**First answer** — three functions (`in_round`, `defer`, `run_flattened`), each caller
+checking `in_round()` first.
+
+**What killed it** — the learner (side question): one caller forgetting the check nests
+rounds again. Then the design pass: `dispatch` boxed the `Round` into a job before knowing
+whether to offload it, and a closure cannot give back what it captured.
+
+**Decided** — one entry point, `run_or_defer`; and `try_defer<T>(value, job: FnOnce(T))`,
+which keeps the value apart from the job until the last moment and hands the **value**
+back when there is no round to defer behind. The learner pushed back ("doesn't that lose
+the generic?"): no — `T` can be a tuple, the job captures everything else, and the
+zero-argument `run_or_defer` stays for when nothing must come back. Every thread-local
+access uses `try_with`: a structure dropped at thread exit can retire after the flattener's
+thread-locals are gone, and `with` would panic inside a thread-local destructor — an abort.
+The negative control first stayed green: `IS_IN_ROUND` is a `Cell<bool>`, which has no
+destructor and stays readable; only `DEFERRED` can be gone. With `with` on `DEFERRED`:
+"thread local panicked on drop, aborting".
+
+## 36. A `reclaim` that panics
+
+**Decided, level by level** — the pile: `free_all` catches per object, frees the rest of
+the chain, counts the panicking object as freed (its state is unknown), and returns
+`(freed, panicked, first_panic)`. Only the first payload: one panic can be re-raised, the
+first is the root event, and keeping all would allocate while failing. A later payload is
+dropped under `catch_unwind` — its own `Drop` may panic (a bug the learner's question
+exposed). The round: returns `RoundReport { panicked, first_panic }` instead of
+re-raising, so the count survives up to the domain (`resume_unwind` carries one value).
+The domain: each job records its own failure, because a round of domain Y can run in domain
+X's flatten loop — the first version charged Y's panic to X. Re-raised only by that
+domain's `cleanup()`, never on the executor thread (it serves every domain sharing it).
+The learner's rule: record the failure, let the caller decide whether to re-run.
+
+## 37. Who owns the executor, and is a round ever lost?
+
+**Decided** — `Inner` holds `Option<Arc<dyn Executor>>` (a `Box` would stop one executor
+from serving many domains; the `Arc` costs nothing per round). `with_offload` makes a
+private `ThreadExecutor`; `with_executor` shares one. An offloaded round has two exits —
+the learner chose a trait with two methods (`run`, `abandon`) over one closure with a
+`Run::Yes | Run::No` flag. `OffloadedRound`'s `Drop` calls `abandon` if it never ran.
+
+**Why no round is lost, whatever the timing** — the learner's objection to the first
+test: "real producers don't wait for the thread to die". Right: a round sent before the
+receiver dies sits in the queue and is discarded with it; one sent after fails to send;
+both are dropped, and `Drop` abandons them. The test was rewritten to submit 100 rounds
+right behind a job that kills the thread, with no waiting: all 100 come back abandoned. It
+also verified that std's `mpsc` discards queued messages when the receiver drops.
+
+**Weak vs Arc** — `Arc` when you own it; `Weak` when you only need to reach it if it still
+exists. `upgrade()` succeeds only while strong > 0 and can never revive a dropped value;
+the upgraded `Arc` keeps the value alive while in use, and may be the last one — so a
+domain can drop on the executor thread. Three `Weak`s: the queued round (a dead domain's
+rounds do nothing), the tick list (an `Arc` there would be a cycle), the thread-local entry.
+
+**The tick** — the executor asking each domain once per poll "is your deadline past?". It
+cannot force a round: the domain's `Trigger` decides. Most ticks find nothing. Memory
+safety never depends on ticks (every round still checks readers); only the deadline does.
+
+## 38. The executor's `Drop`: wait, except when it can't
+
+**The learner's challenge** — "it is inconsistent: the only reason we don't join on the
+executor's own thread is that we can't". True, and the guarantee still holds once stated
+precisely: when the thread that dropped the executor moves on, every round has finished,
+or that thread will finish them itself. Why join at all: so that when `drop` returns, no
+`reclaim` side effects are still running, and threads do not pile up. Not for memory
+safety — queued rounds hold only a `Weak`. The one gap: in the self-drop case nobody can
+join, so a process that exits right then can cut a round short; `cleanup()` before the last
+handle closes it.
+
+**The test** — a round that holds the executor's last `Arc` drops it while running; the
+learner found the first version (two channels, thread names) too complicated, and it is.
+The idea in one line: the line after the `drop` is reached only if `Drop` returned. With
+the thread-id check removed, std panicked (joining yourself), and the test failed.
+
+## 39. Why the sketch kept changing, and the design pass
+
+**What happened** — the sketch changed after almost every prompt; the learner: "how can I
+follow then?" Some changes were legitimate (the bench; the learner's choices). Others were
+the teacher's fault: sections written before every path through them was walked, so each
+flaw surfaced only when its piece came up — the executor sending to its own channel, a
+`new_cyclic` race that could drop a domain's tick, an abandoned round leaving `cleanup()`
+hanging, a thread-local keyed by an address a new scheme can reuse, ticks starving under a
+steady stream.
+
+**Decided** — the sketch is frozen; it changes only with the learner's yes, one changelog
+line per change. One full design pass walked every path (inline, nested, offload, tick,
+cleanup, panic, thread exit, domain drop, executor drop) and found nine problems in one
+batch — the worst: a time round that "gave back" a count ≤ 0 never ran, so a slow
+retirer's uncounted objects were never freed, and `cleanup()` missed them too. Fixed by
+letting time and `take_now` rounds always run; the signed count absorbs it.
+
+**Teacher's wrong turns, plainly** — the unneeded `id` reasoning; option (a) for the
+self-send, which could not work (inside any job the flag is already true); an unannounced
+field change while writing `spawn`; a negative control that stayed green until aimed at the
+right thread-local; tests written beyond what was asked (reverted, and recorded as a rule).
+
+## 40. Freeing through a reference: a pointer's history, not its type (2026-12-02)
+
+**What happened** — the learner's `ThreadPiles::drop` looped over `iter()` and freed each
+pile it was handed: `Box::from_raw(pile as *const _ as *mut CachePadded<ThreadPile>)`, with
+`pile: &ThreadPile`. The loop is right (it reaches every pile, the orphan included) and the
+address is right. Miri still rejects it, in both borrow models, on the first pile freed.
+
+**Why** — a pointer is an address plus a permission, and the permission comes from where
+the pointer came from, not from its type. `Box::into_raw` hands out a pointer that may
+read, write and free all 128 bytes. A `&T` made from it is weaker: it promises that nothing
+reached through it writes the bytes outside an `UnsafeCell`, and it reaches only the bytes
+of the `T` it points at. A cast (`&T as *const T as *mut U`) changes the type and keeps the
+permission. Freeing counts as writing every byte of the allocation.
+
+So a pointer made from `&T` may free an allocation only if every byte of that allocation
+is (1) inside the `T` and (2) inside an `UnsafeCell`. Six small programs under Miri, same
+result in Stacked Borrows and Tree Borrows:
+
+| Freed through | Result | First byte refused |
+|---|---|---|
+| `&Pile` inside a 128-byte padded box (the learner's shape) | UB | 0x19: padding after the 1-byte `AtomicBool` at 0x18 |
+| the same, the inner type with no padding bytes | UB | 0x20: the first byte outside the 32-byte `&` |
+| `&Padded<NoPad>`, the whole 128 bytes | UB | 0x20: the wrapper's own padding, not in an `UnsafeCell` |
+| `&NoPad` in a plain `Box<NoPad>`: whole allocation, every byte in a cell | passes | |
+| `&u64` in a `Box<u64>` | UB | 0x0 |
+| the raw pointer itself, kept as `*const`, cast to `*mut`, a `&` used in between to read | passes | |
+
+The last row is the point: `*const` versus `*mut` is only the type. What matters is that
+the pointer was never passed through a `&`. `head`, each `next` and `orphan` hold the very
+pointers `Box::into_raw` returned, so `Drop` frees through those.
+
+**Why the rule exists** — the compiler uses the promise: while a `&T` is live it may assume
+the bytes outside cells do not change and the memory stays valid, and it keeps values in
+registers and reorders reads on that basis. A free through a `&` would break every such
+assumption. Today's machine code for this `Drop` would very likely work; the costs are that
+it is outside the language rules, and that Miri fails every test that drops a
+`ThreadPiles`, so Miri can check nothing else in the crate.
+
+**Why rounds are fine with `&ThreadPile`** — `take_all`, `push`, `in_use` and `since_flush`
+all go through atomics, which are `UnsafeCell` inside: writing those bytes through a shared
+reference is exactly what a cell is for. Reading and using a pile needs `&`; freeing its
+record needs the original pointer.
+
+**How the orphan got here** — it began as a field of `ThreadPiles`; the learner asked why
+it wasn't built like every other pile, and it became a boxed pile reached through a stored
+pointer, which `iter()` yields first. **Teacher's wrong turns:** recommended three
+different shapes in three answers (field, in the list, the learner's), and said the
+learner's `Drop` "never reaches the orphan" while describing a walk his code doesn't do —
+his `Drop` uses `iter()`, which does reach it. The Miri run replaced the argument.
+
+## 41. Two piles claimed at once: loom finds the missing edge (2026-12-03)
+
+**The model** — two threads call `claim` on an empty `ThreadPiles`; after both are
+joined, `iter()` must count 3 (the orphan plus two new piles). The count runs after
+`join`, which already orders everything, so it cannot race with anything. The race is
+inside `claim`: it first walks `iter()` looking for a free pile, so one thread can walk the
+list while the other publishes a new pile. The walk reads the new pile's `next`, a
+`sync::UnsafeCell`, so loom checks that read against the write in `claim`. Two threads,
+not three: the race needs two, and a third only multiplies the interleavings.
+
+**First run: red, at a line inside loom** — the default report points at
+`loom-0.7.2/src/rt/location.rs:115`, where loom raises the panic, not at the code at
+fault. `LOOM_LOCATION=1` makes loom name the three lines that matter:
+
+```
+Causality violation: Concurrent read and write accesses.
+    created: thread_piles.rs:59   next: UnsafeCell::new(null())
+       read: thread #2 @ :184     Iter::next reads `next`
+      write: thread #1 @ :120     claim writes `next = head`
+```
+
+Thread 1 links its pile (`next = head`) and publishes it with a compare-exchange on
+`head`. Thread 2's walk loads `head`, reaches that pile and reads `next`. With `Relaxed` on
+both, nothing orders the read after the write. The red also proves the model is not
+vacuous: it does reach the walk-meets-publish interleaving (see 29: a model that never
+gets there is green for free).
+
+**The fix, derived from the handoff** — the data handed over is `next`; the signal is
+`head`. Publish = `Release` on the successful compare-exchange in `claim`; observe =
+`Acquire` on the `head` load in `iter()`. Green.
+
+**Negative control** — set each of the two back to `Relaxed` on its own; each alone must
+turn loom red again.
+
+**Smaller things on the way** — `NEXT_ID` moved to std's `AtomicU64`: loom's atomics
+cannot sit in a `static` (`AtomicU64::new` is not `const` there), and nothing synchronizes
+through the id counter. The first loom build failed on exactly that.
+
+**Teacher's wrong turn** — asked to review the learner's model, then asked to write one,
+the teacher rewrote it with only cosmetic changes (two threads instead of three, names, a
+doc comment), and should have said "yours is right" instead.

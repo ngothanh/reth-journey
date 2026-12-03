@@ -414,8 +414,10 @@ released pile must **keep** its objects. A scheme holds `piles: Arc<ThreadPiles>
 
 **D8 — finding a thread's pile, and handing it back at thread exit** (L30). One
 `thread_local` per thread: `RefCell<Vec<Entry>>`, `Entry { id: u64, owner: Weak<ThreadPiles>,
-pile: *const ThreadPile }`. `id` comes from a global counter and is never reused, so a new
-`ThreadPiles` at a freed one's address never matches a stale entry. At thread exit the
+pile: *const ThreadPile }`. `id` comes from a global counter and is never reused; it is the key `mine()` matches
+on. *(Corrected 2026-11-28: the `id` is kept for clarity, not safety — the entry's `Weak`
+already keeps a dead `ThreadPiles`'s address from being reused, so comparing
+`Weak::as_ptr` would be safe too. The learner chose the explicit key.)* At thread exit the
 `thread_local`'s `Drop` upgrades each `owner`, and only if it is alive releases the pile
 (`in_use = false`): a dead scheme's freed pile is never written. Dead entries are pruned on
 lookup.

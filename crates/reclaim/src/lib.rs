@@ -14,6 +14,7 @@ mod registry;
 #[cfg(test)]
 mod test_support;
 mod trigger;
+mod thread_piles;
 
 pub use domain::*;
 pub use executor::*;
