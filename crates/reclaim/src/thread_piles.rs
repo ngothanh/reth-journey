@@ -373,6 +373,9 @@ mod tests {
 
     /// A thread that exits hands its pile back: the next thread gets that pile, and no
     /// new one is made.
+    ///
+    /// Negative control (run 2026-12-03, macOS): `Entry::drop` doing nothing fails with
+    /// "the exited thread's pile was not reused".
     #[test]
     fn an_exited_threads_pile_is_reused() {
         let piles = ThreadPiles::new();
@@ -418,6 +421,9 @@ mod tests {
         // Destruction order of thread-locals is up to the platform. This thread touches
         // AT_EXIT first and MINE last, so where they are dropped in reverse order (the usual
         // case, and macOS), MINE is gone when AT_EXIT drops. The first assert checks that.
+        //
+        // Negative control (run 2026-12-03, macOS): `MINE.with` instead of `try_with` in
+        // `mine()` aborts with "thread local panicked on drop, aborting".
         let piles = ThreadPiles::new();
         let drops = Arc::new(AtomicUsize::new(0));
         let mine_was_gone = Arc::new(AtomicBool::new(false));
@@ -458,6 +464,9 @@ mod tests {
     /// The last `Arc<ThreadPiles>` is dropped while a thread still has an entry for one of
     /// its piles. When that thread exits, its entry must not write the freed pile.
     /// Run under Miri: `cargo +nightly miri test --lib thread_piles`.
+    ///
+    /// Negative control (run 2026-12-03): without the `upgrade()` check in `Entry::drop`,
+    /// Miri reports "encountered a dangling reference (use-after-free)".
     #[test]
     fn a_scheme_dropped_before_its_thread_exits_is_not_written() {
         thread::spawn(|| {
@@ -486,6 +495,10 @@ mod loom_tests {
     /// looking for a free pile, so one thread can walk the list while the other publishes a
     /// new pile: the walk reads that pile's `next`, which loom checks against the write in
     /// `claim`. Whatever the interleaving, both new piles must end up in the list.
+    ///
+    /// Negative control (run 2026-12-03): the publish in `claim` back to `Relaxed`, or the
+    /// `head` load in `iter` back to `Relaxed`, each alone gives "Causality violation:
+    /// Concurrent read and write accesses".
     #[test]
     fn a_walk_sees_a_new_pile_whole() {
         loom::model(|| {
@@ -536,6 +549,9 @@ mod loom_tests {
     /// (`claim` + `release` directly, not thread exit: loom's `join` returns before a
     /// thread's thread-locals drop, and loom cannot see the ordering of std's `Arc`, which
     /// would make an `Entry` look like it frees the piles unsynchronized.)
+    ///
+    /// Green with `in_used` `Relaxed`: everything handed to the next owner is an atomic.
+    /// Not vacuous (run 2026-12-03): a `panic!` in `claim`'s reuse branch is reached.
     #[test]
     fn a_released_pile_handed_to_a_new_owner_keeps_its_objects() {
         loom::model(|| {

@@ -1197,8 +1197,9 @@ gets there is green for free).
 `head`. Publish = `Release` on the successful compare-exchange in `claim`; observe =
 `Acquire` on the `head` load in `iter()`. Green.
 
-**Negative control** — set each of the two back to `Relaxed` on its own; each alone must
-turn loom red again.
+**Negative control** (run 2026-12-03) — the publish back to `Relaxed` alone, then the
+`head` load back to `Relaxed` alone: each gives "Causality violation: Concurrent read and
+write accesses" again.
 
 **Smaller things on the way** — `NEXT_ID` moved to std's `AtomicU64`: loom's atomics
 cannot sit in a `static` (`AtomicU64::new` is not `const` there), and nothing synchronizes
@@ -1207,3 +1208,50 @@ through the id counter. The first loom build failed on exactly that.
 **Teacher's wrong turn** — asked to review the learner's model, then asked to write one,
 the teacher rewrote it with only cosmetic changes (two threads instead of three, names, a
 doc comment), and should have said "yours is right" instead.
+
+## 42. Handing a pile to a new owner: what loom can and cannot see (2026-12-03)
+
+**Two loom threads shared one `MINE`** — the first model of `mine()` failed with "two live
+threads share one pile": both got the same address. Loom runs every model thread on one OS
+thread, so std's `thread_local!` is one `MINE` for all of them. Fix: `#[cfg(loom)] use
+loom::thread_local;` above `MINE`, as `flatten.rs` already does.
+
+**Then loom blamed a race the real program cannot have** — the release-then-reuse model
+(two threads, each `mine()` + push + exit) reported a causality violation in
+`ThreadPiles::drop`, called from an `Entry::drop` at loom thread exit. Two loom facts,
+read in loom 0.7.2's source:
+
+1. loom's `join` returns when the closure returns (`thread.rs:168-169`); the thread's
+   thread-locals are dropped afterwards, in `thread_done`. std's `join` waits for them.
+2. So the model's main thread, past `join`, could drop its `Arc` between an `Entry`'s
+   `upgrade()` and the end of its `Entry::drop` — which then drops the last `Arc` and frees
+   the piles on the exiting thread.
+
+In a real program that is safe: dropping a std `Arc` is a `Release` decrement, and the last
+drop runs an `Acquire` fence, so the freeing thread sees every pile write. Loom does not see
+that edge, because `ThreadPiles` uses std's `Arc`, whose atomics loom does not model — and
+the code cannot switch to loom's `Arc`: loom 0.7 has no `Weak`.
+
+**Decided** — the model tests what it is about (a released pile reused with its objects)
+without thread exit: `ThreadPile::release(&self)` names the `in_used` store, `Entry::drop`
+calls it, and the model's threads `claim()`, push, `release()`. Thread exit stays covered by
+std (an exited thread's pile is reused) and Miri (a scheme dropped before its thread exits).
+
+**`in_used` stays `Relaxed`** — derived from the handoff: what the next owner touches is
+the pile's `RetiredList` head and `since_flushed`, both atomics. The objects themselves
+travel through the list: push is a `Release` CAS, every later push is an RMW (a release
+sequence), and a round's `take_all` is an `Acquire` swap. Nothing non-atomic hangs on
+`in_used`. Loom: green with `Relaxed`, and not vacuous — a `panic!` put in `claim`'s reuse
+branch is reached.
+
+**Negative controls** (run 2026-12-03, each a temporary change, file restored after):
+
+| Change | Caught by | Result |
+|---|---|---|
+| publish in `claim` → `Relaxed` | loom | causality violation |
+| `head` load in `iter` → `Relaxed` | loom | causality violation |
+| `Entry::drop` does nothing | std | "the exited thread's pile was not reused" |
+| `MINE.with` instead of `try_with` in `mine()` | std | "thread local panicked on drop, aborting" |
+| no `upgrade()` check in `Entry::drop` | Miri | "dangling reference (use-after-free)" |
+
+**State** — A5 done: 6 std tests (all also under Miri, no leaks), 3 loom models.

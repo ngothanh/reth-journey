@@ -15,6 +15,7 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-03 | §10 rewritten to match the built code: the orphan is boxed but **outside** the list (`Iter` = `piles` + `orphan_done`, no `PhantomData`); `in_used` stays `Relaxed` (everything handed over is atomic; loom green, not vacuous); code field names (`in_used`, `since_flushed`); `ThreadPile::new(in_used)` | §10 | learner ("you do it all") |
 | 2026-12-03 | §10: `ThreadPile::release(&self)` (private) — the `in_used` store, named; `Entry::drop` calls it. Lets the loom model test release → claim without thread exit (loom's `join` returns before thread-locals drop, and loom can't see std `Arc`'s ordering) | §10 | learner (yes) |
 | 2026-11-29 | §10: the orphan is a boxed pile **in the list** (in_use = true forever), its address kept in `orphan`; `iter()` is a plain list walk (`Iter` = raw pointer + `PhantomData`, like C3); `ThreadPiles::drop` frees every pile in one raw walk, orphan included; `claim` private; `ThreadPile::new()` takes no argument | §10 | learner (option C, after brainstorming) |
 | 2026-11-27 | "Order to build in" replaced: components first (A1–A7), then the connection in `Domain` (B1–B7) | order table | learner |
@@ -40,7 +41,7 @@ change is one line here, newest first.
 | A2 | `retire` | tests: a panic mid-chain; a second payload whose `Drop` panics | std + Miri green; negative control red | 0.5 h |
 | A3 | `flatten` | `try_defer<T>`, `assert_not_in_round`, `try_with` fallbacks | their tests green | 1 h |
 | A4 | `executor` | visibility (item 7); tests with a fake `OffloadedJob` and a fake `Tick` | run on another thread; failed send / drop → abandon; ticks on poll and under a steady stream; dead tick removed; `Drop` joins; `Drop` on its own thread returns | 1.5 h |
-| A5 | `thread_piles` | the whole component (§10: D7, D8, item 5) | loom push vs take; exited thread's pile reused; Miri dead-scheme exit; orphan pile at thread exit | 3.5 h |
+| A5 ✅ | `thread_piles` | the whole component (§10: D7, D8, item 5) | loom push vs take; exited thread's pile reused; Miri dead-scheme exit; orphan pile at thread exit | 3.5 h |
 | A6 | `reclaimer` + `leak` | `RoundReport`; `run_round → RoundReport` | builds | 0.5 h |
 | A7 | `FreeAll` + `ChainNode` | the test scheme on `trigger` + `thread_piles` + `free_all` | called directly: round at threshold, report, tick, abandon, take_round_now | 1 h |
 
@@ -402,72 +403,66 @@ impl Drop for ThreadExecutor {
 While an offloaded round waits in the channel it is still *owned*, so
 `rounds_in_progress()` covers it — `cleanup()` needs no separate backlog check.
 
-## 10. `thread_piles.rs` — each thread's own pile, visible to every round (L30; D7, D8)
+## 10. `thread_piles.rs` ✅ — each thread's own pile, visible to every round (L30; D7, D8)
+
+As built (2026-12-03). Field names are the code's (`in_used`, `since_flushed`).
 
 ```rust
-/// Every thread's own pile, in a list the scheme owns: only grows, never freed while the
-/// scheme lives, a pile reused after its thread exits. Its own type, not Registry<P> (D7):
-/// releasing a pile must keep its objects, and Payload::clear would empty them.
 pub(crate) struct ThreadPiles {
-    id: u64,                                   // D8: from a global counter (std AtomicU64),
-                                               //   never reused; kept for clarity
-    head: AtomicPtr<CachePadded<ThreadPile>>,  // the list — the orphan is one of its piles
-    orphan: *const CachePadded<ThreadPile>,    // item 5 + 2026-11-29: the orphan's address,
-}                                              //   for mine()'s fallback
+    id: u64,                                   // D8: std AtomicU64 NEXT_ID (loom's can't be
+                                               //   in a static), never reused
+    head: AtomicPtr<CachePadded<ThreadPile>>,  // the list of claimed piles
+    orphan: *const CachePadded<ThreadPile>,    // item 5: boxed in `new`, NOT in the list,
+}                                              //   in_used = true forever
+// SAFETY'd `unsafe impl Send + Sync`: orphan is written once in `new`; pile fields written
+// after publishing are atomics, `next` only before; piles freed only in `drop`.
+
 pub(crate) struct ThreadPile {
-    pile: RetiredList,                         // owner pushes, a round takes (C2's loom-checked pair)
-    in_use: AtomicBool,                        // claimed by one thread; released at thread exit
-    since_flush: AtomicIsize,                  // pushes not yet counted (fetch_add/fetch_sub:
-                                               //   the orphan has many pushers), Relaxed
+    pile: RetiredList,
+    in_used: AtomicBool,
+    since_flushed: AtomicIsize,                // fetch_add/fetch_sub: the orphan has many pushers
     next: UnsafeCell<*const CachePadded<ThreadPile>>,
 }
 
 impl ThreadPile {
-    fn new() -> Self;                          // empty, in_use = TRUE (claimed by its creator;
-                                               //   the orphan is never claimable)
-    /// Pushes `obj`. Returns Some(BATCH) on every BATCH-th push (BATCH = 20).
+    pub(crate) fn new(in_used: bool) -> Self;
     /// # Safety: the same promises as RetiredList::push.
-    pub(crate) unsafe fn push<T: Retirable>(&self, obj: *mut T) -> Option<isize>;
+    pub(crate) unsafe fn push<T: Retirable>(&self, obj: *mut T) -> Option<isize>; // Some(BATCH) every BATCH-th push
     pub(crate) fn take_all(&self) -> *mut RetireLink;
-    fn release(&self);                         // in_use = false: the next claim may take it
+    fn release(&self);                         // in_used = false (Relaxed), called by Entry::drop
 }
 
 impl ThreadPiles {
-    /// The orphan is created HERE, as the first pile of the list (Box::into_raw, in_use
-    /// = true forever), and its address is kept in `orphan`. New piles are pushed at head,
-    /// so the orphan drifts to the end of the list.
-    pub(crate) fn new() -> Arc<Self>;          // a scheme holds Arc<ThreadPiles> (D7)
-    /// Private: a free pile (compare-exchange in_use false → true, Acquire), else a new one
-    /// pushed at head (Release). Walks `iter()`; the orphan's compare-exchange always fails,
-    /// so it is never handed out — no special case.
-    fn claim(&self) -> &ThreadPile;
-    /// This thread's pile: found in MINE by `id`, or claimed and remembered there. If MINE
-    /// is gone (thread exit, `try_with` fails): `unsafe { &*self.orphan }` — contended, rare.
-    pub(crate) fn mine(self: &Arc<Self>) -> &ThreadPile;
-    /// Every pile, in use or free — the orphan among them: a round takes from all.
-    pub(crate) fn iter(&self) -> Iter<'_>;
+    pub(crate) fn new() -> Arc<Self>;
+    fn claim(&self) -> &ThreadPile;            // reuse: CAS in_used false→true over iter() (the
+                                               //   orphan's always fails); else Box::into_raw,
+                                               //   next = head, CAS head (Release)
+    pub(crate) fn mine(self: &Arc<Self>) -> &ThreadPile;   // MINE by id, else claim + Entry;
+                                                           //   MINE gone → the orphan
+    pub(crate) fn iter(&self) -> Iter<'_>;     // head loaded with Acquire
 }
 
-/// The C3 registry's Iter: a raw pointer + PhantomData (it holds no real borrow, so the
-/// PhantomData carries the lifetime). Acquire load of head in `iter()`; reads `next` before
-/// yielding.
-pub(crate) struct Iter<'a> { current: *const CachePadded<ThreadPile>, _piles: PhantomData<&'a ThreadPiles> }
+/// Yields the orphan first, then walks the list. Holds a real borrow: no PhantomData.
+pub(crate) struct Iter<'a> { piles: &'a ThreadPiles, current: *const CachePadded<ThreadPile>, orphan_done: bool }
 
 impl Drop for ThreadPiles {
-    // ONE walk over the raw list (head, then each next — the raw pointers from
-    // Box::into_raw, which may be freed; never through iter()'s shared references):
-    // for each pile: read next first; debug_assert!(take_all().is_null()) — the scheme's
-    // teardown must have freed the objects; Box::from_raw. The orphan is freed in the same
-    // loop like any other pile. Relaxed: &mut self, no other thread can reach the list.
+    // free_pile(orphan), then walk head → next freeing each — always through the raw
+    // pointers from Box::into_raw, never through iter()'s &ThreadPile (Miri: a pointer made
+    // from a shared reference may not free; journal 40).
 }
+unsafe fn free_pile(p: *mut CachePadded<ThreadPile>) -> *mut CachePadded<ThreadPile>;
+    // debug_assert empty; read next; Box::from_raw; return next
 
-// D8 — finding and handing back a thread's pile:
-thread_local! { static MINE: RefCell<Vec<Entry>> }        // loom's under cfg(loom)
+// D8:
+#[cfg(loom)] use loom::thread_local;           // loom threads share one OS thread
+thread_local! { static MINE: RefCell<Vec<Entry>> }
 struct Entry { id: u64, owner: Weak<ThreadPiles>, pile: *const ThreadPile }
-// lookup: by id; entries whose owner no longer upgrades are pruned
-// thread exit (Drop of Entry): if owner.upgrade() succeeds (check + hold, one atomic step),
-//   pile.in_use.store(false, Release) — a dead scheme's freed pile is never written
+// Entry::drop: if let Some(_owner) = owner.upgrade() { pile.release() }  — `_owner`, not `_`
 ```
+
+**Orderings.** `head`: publish `Release` (claim) / observe `Acquire` (iter) — the data handed
+over is `next`. `in_used`: `Relaxed` on both sides — everything the next owner touches
+(`pile`, `since_flushed`) is an atomic; loom green and not vacuous (journal 42).
 
 ---
 
