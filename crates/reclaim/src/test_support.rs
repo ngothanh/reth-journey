@@ -340,4 +340,62 @@ mod free_all_tests {
         }
         assert_eq!(drops.load(Ordering::Relaxed), 5);
     }
+
+    /// Retires one node into the scheme from a thread-local destructor.
+    struct RetiresOnDrop {
+        scheme: Arc<FreeAll>,
+        node: *mut Node,
+    }
+
+    impl Drop for RetiresOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: `node` is new, never shared, and retired once here.
+            let _ = unsafe { self.scheme.retire(self.node) };
+        }
+    }
+
+    thread_local! {
+        static AT_EXIT: std::cell::RefCell<Option<RetiresOnDrop>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// An object retired while its thread exits lands on the orphan pile; the next round
+    /// must free it like any other.
+    ///
+    /// Destruction order of thread-locals is up to the platform. The thread touches AT_EXIT
+    /// first and the scheme's thread-local (`MINE`, through its first retire) last, so where
+    /// they are dropped in reverse order (the usual case, and macOS), `MINE` is gone when
+    /// AT_EXIT retires, and the object goes to the orphan.
+    ///
+    /// Negative control (run 2026-12-04, macOS): `free_every_pile` skipping the orphan
+    /// (`iter().skip(1)`) fails this test with 1 drop instead of 2.
+    #[test]
+    fn a_round_frees_what_was_retired_during_thread_exit() {
+        let scheme = Arc::new(FreeAll::new(THRESHOLD_FLOOR, NEVER));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        {
+            let (scheme, drops) = (scheme.clone(), drops.clone());
+            std::thread::spawn(move || {
+                let node = Box::into_raw(Node::boxed(0, &drops));
+                AT_EXIT.with(|slot| {
+                    *slot.borrow_mut() = Some(RetiresOnDrop {
+                        scheme: scheme.clone(),
+                        node,
+                    })
+                });
+                retire_node(&scheme, &drops); // registers MINE after AT_EXIT
+            })
+            .join()
+            .unwrap();
+        }
+
+        let round = scheme.take_round_now().unwrap();
+        scheme.run_round(round);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            2,
+            "the object retired during thread exit was not freed"
+        );
+    }
 }
