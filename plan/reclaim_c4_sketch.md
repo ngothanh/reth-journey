@@ -15,6 +15,7 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-04 | §6: `FreeAll::new(threshold, period)` (the period lets a test make the deadline always past); piles are A5's `Arc<ThreadPiles>`; `free_every_pile` sums `free_all` over every pile, orphan included. Note: `Trigger` clamps any threshold below `THRESHOLD_FLOOR` (1000) up to it, so B3's "threshold 1" chain test needs another way to round (e.g. `take_round_now`) | §6 | learner ("you implement it") |
 | 2026-12-03 | §10 rewritten to match the built code: the orphan is boxed but **outside** the list (`Iter` = `piles` + `orphan_done`, no `PhantomData`); `in_used` stays `Relaxed` (everything handed over is atomic; loom green, not vacuous); code field names (`in_used`, `since_flushed`); `ThreadPile::new(in_used)` | §10 | learner ("you do it all") |
 | 2026-12-03 | §10: `ThreadPile::release(&self)` (private) — the `in_used` store, named; `Entry::drop` calls it. Lets the loom model test release → claim without thread exit (loom's `join` returns before thread-locals drop, and loom can't see std `Arc`'s ordering) | §10 | learner (yes) |
 | 2026-11-29 | §10: the orphan is a boxed pile **in the list** (in_use = true forever), its address kept in `orphan`; `iter()` is a plain list walk (`Iter` = raw pointer + `PhantomData`, like C3); `ThreadPiles::drop` frees every pile in one raw walk, orphan included; `claim` private; `ThreadPile::new()` takes no argument | §10 | learner (option C, after brainstorming) |
@@ -42,7 +43,7 @@ change is one line here, newest first.
 | A3 | `flatten` | `try_defer<T>`, `assert_not_in_round`, `try_with` fallbacks | their tests green | 1 h |
 | A4 | `executor` | visibility (item 7); tests with a fake `OffloadedJob` and a fake `Tick` | run on another thread; failed send / drop → abandon; ticks on poll and under a steady stream; dead tick removed; `Drop` joins; `Drop` on its own thread returns | 1.5 h |
 | A5 ✅ | `thread_piles` | the whole component (§10: D7, D8, item 5) | loom push vs take; exited thread's pile reused; Miri dead-scheme exit; orphan pile at thread exit | 3.5 h |
-| A6 | `reclaimer` + `leak` | `RoundReport`; `run_round → RoundReport` | builds | 0.5 h |
+| A6 ✅ | `reclaimer` + `leak` | `RoundReport`; `run_round → RoundReport` | builds | 0.5 h |
 | A7 | `FreeAll` + `ChainNode` | the test scheme on `trigger` + `thread_piles` + `free_all` | called directly: round at threshold, report, tick, abandon, take_round_now | 1 h |
 
 **Phase B — the core connection, in `Domain`:**

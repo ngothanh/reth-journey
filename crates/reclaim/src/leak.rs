@@ -1,5 +1,5 @@
 use crate::trigger::Round;
-use crate::{Guard, Reclaimer, Retirable, Root};
+use crate::{Guard, Reclaimer, Retirable, Root, RoundReport};
 
 pub struct Leak {}
 
@@ -39,7 +39,7 @@ unsafe impl Reclaimer for Leak {
         None
     }
 
-    fn run_round(&self, round: Round) {
+    fn run_round(&self, round: Round) -> RoundReport {
         unreachable!()
     }
 

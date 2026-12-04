@@ -75,3 +75,269 @@ unsafe impl Retirable for Node {
         }
     }
 }
+
+/// The test scheme: frees every retired object at every round.
+///
+/// Correct ONLY because the tests that use it never hold a guard while a round runs: its
+/// guard is `Leak`'s, which protects nothing. Never use it outside tests.
+pub(crate) struct FreeAll {
+    piles: Arc<crate::thread_piles::ThreadPiles>,
+    trigger: crate::trigger::Trigger,
+    /// Below `THRESHOLD_FLOOR` (1000) the trigger uses the floor instead.
+    threshold: isize,
+}
+
+impl FreeAll {
+    /// `period`: the time-round period in ns. `trigger::PERIOD_NS` normally; 0 makes every
+    /// count update (every `BATCH`-th retire) and every `tick` start a time round.
+    pub(crate) fn new(threshold: isize, period: u64) -> Self {
+        FreeAll {
+            piles: crate::thread_piles::ThreadPiles::new(),
+            trigger: crate::trigger::Trigger::new(period),
+            threshold,
+        }
+    }
+
+    /// Takes every pile, the orphan included, and frees what was on them. Returns
+    /// `free_all`'s three values summed over the piles; a later pile's payload is dropped,
+    /// under `catch_unwind` for the same reason as in `free_all`.
+    fn free_every_pile(&self) -> (usize, usize, Option<Box<dyn std::any::Any + Send>>) {
+        let (mut freed, mut panicked, mut first_panic) = (0, 0, None);
+        for pile in self.piles.iter() {
+            // SAFETY: the chain comes from `take_all` on this thread and is not used again.
+            // No reader holds any of its objects: the tests that use `FreeAll` hold no
+            // guard while a round runs (see the type's doc).
+            let (f, p, payload) = unsafe { crate::retire::RetiredList::free_all(pile.take_all()) };
+            freed += f;
+            panicked += p;
+            match (&first_panic, payload) {
+                (None, payload) => first_panic = payload,
+                (Some(_), Some(later)) => {
+                    let _ =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(later)));
+                }
+                (Some(_), None) => {}
+            }
+        }
+        (freed, panicked, first_panic)
+    }
+}
+
+// SAFETY: NOT sound in general — `FreeAll` frees objects a guard may still hold. It is sound
+// for the tests that use it, because they never hold a guard while a round runs. It frees
+// each object only through its own `reclaim`, once (`free_all`).
+unsafe impl crate::Reclaimer for FreeAll {
+    type Guard = crate::LeakGuard;
+
+    fn guard(&self) -> Self::Guard {
+        crate::LeakGuard {}
+    }
+
+    unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<crate::trigger::Round> {
+        // SAFETY: the caller keeps `retire`'s promises, which are `push`'s.
+        let counted = unsafe { self.piles.mine().push(obj) }?;
+        self.trigger
+            .on_retire(counted, self.threshold, crate::clock::now_ns)
+    }
+
+    fn tick(&self) -> Option<crate::trigger::Round> {
+        self.trigger
+            .on_retire(0, self.threshold, crate::clock::now_ns)
+    }
+
+    fn run_round(&self, round: crate::trigger::Round) -> crate::RoundReport {
+        let (freed, panicked, first_panic) = self.free_every_pile();
+        self.trigger.end_round(round, freed as isize);
+        crate::RoundReport {
+            panicked,
+            first_panic,
+        }
+    }
+
+    fn abandon_round(&self, round: crate::trigger::Round) {
+        self.trigger.end_round(round, 0);
+    }
+
+    fn take_round_now(&self) -> Option<crate::trigger::Round> {
+        Some(self.trigger.take_now(crate::clock::now_ns))
+    }
+
+    fn rounds_in_progress(&self) -> usize {
+        self.trigger.owned_rounds()
+    }
+}
+
+impl Drop for FreeAll {
+    /// Teardown: free whatever is still on the piles. No round can run any more and no
+    /// guard can exist, so everything can go.
+    fn drop(&mut self) {
+        let _ = self.free_every_pile();
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod free_all_tests {
+    use super::{FreeAll, Node};
+    use crate::trigger::THRESHOLD_FLOOR;
+    use crate::{Reclaimer, Retirable, RetireLink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A period no test lasts: no time round can start by itself. Not `PERIOD_NS` (2 s):
+    /// under Miri, 1000 retires take longer than that, and a time round fired early.
+    const NEVER: u64 = 3_600 * 1_000_000_000;
+
+    fn retire_node(scheme: &FreeAll, drops: &Arc<AtomicUsize>) -> Option<crate::trigger::Round> {
+        let node = Box::into_raw(Node::boxed(0, drops));
+        // SAFETY: `node` is new, never shared, and retired once here.
+        unsafe { scheme.retire(node) }
+    }
+
+    /// Frees itself, then panics with "boom" (the object is freed first, so the panic does
+    /// not leak it).
+    struct Boom {
+        link: RetireLink,
+        drops: Arc<AtomicUsize>,
+    }
+
+    unsafe impl Retirable for Boom {
+        fn retire_link(&self) -> &RetireLink {
+            &self.link
+        }
+        unsafe fn reclaim(ptr: *mut Self) {
+            // SAFETY: `ptr` came from `Box::into_raw` and is freed once.
+            let boom = unsafe { Box::from_raw(ptr) };
+            boom.drops.fetch_add(1, Ordering::Relaxed);
+            drop(boom);
+            panic!("boom");
+        }
+    }
+
+    #[test]
+    fn a_round_starts_at_the_threshold_and_frees_everything() {
+        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let threshold = THRESHOLD_FLOOR as usize;
+
+        for _ in 0..threshold - 1 {
+            assert!(
+                retire_node(&scheme, &drops).is_none(),
+                "a round before the threshold"
+            );
+        }
+        let round = retire_node(&scheme, &drops).expect("no round at the threshold");
+        assert_eq!(scheme.rounds_in_progress(), 1);
+
+        let report = scheme.run_round(round);
+
+        assert_eq!(drops.load(Ordering::Relaxed), threshold);
+        assert_eq!(report.panicked, 0);
+        assert!(report.first_panic.is_none());
+        assert_eq!(scheme.rounds_in_progress(), 0);
+    }
+
+    #[test]
+    fn the_report_counts_panics_and_keeps_the_first() {
+        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        for i in 0..10 {
+            if i % 3 == 0 && i > 0 {
+                // objects 3, 6 and 9 panic in `reclaim`
+                let boom = Box::into_raw(Box::new(Boom {
+                    link: RetireLink::new(),
+                    drops: drops.clone(),
+                }));
+                // SAFETY: `boom` is new, never shared, and retired once here.
+                assert!(unsafe { scheme.retire(boom) }.is_none());
+            } else {
+                assert!(retire_node(&scheme, &drops).is_none());
+            }
+        }
+        let round = scheme.take_round_now().unwrap();
+        let report = scheme.run_round(round);
+
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            10,
+            "a panic stopped the round"
+        );
+        assert_eq!(report.panicked, 3);
+        let payload = report.first_panic.expect("the first payload was not kept");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
+    }
+
+    #[test]
+    fn a_tick_past_the_deadline_starts_a_round() {
+        let scheme = FreeAll::new(THRESHOLD_FLOOR, 0); // the deadline is always past
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..5 {
+            assert!(
+                retire_node(&scheme, &drops).is_none(),
+                "5 retires are below BATCH"
+            );
+        }
+        let round = scheme.tick().expect("no round past the deadline");
+        scheme.run_round(round);
+
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            5,
+            "the round missed uncounted objects"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_round_frees_nothing_and_gives_its_count_back() {
+        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let threshold = THRESHOLD_FLOOR as usize;
+
+        for _ in 0..threshold - 1 {
+            retire_node(&scheme, &drops);
+        }
+        let round = retire_node(&scheme, &drops).unwrap();
+        scheme.abandon_round(round);
+
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            0,
+            "an abandoned round freed objects"
+        );
+        assert_eq!(scheme.rounds_in_progress(), 0);
+
+        // The count came back: the next count update (BATCH retires) is over the threshold.
+        let next = (0..crate::thread_piles::BATCH).find_map(|_| retire_node(&scheme, &drops));
+        let round = next.expect("the abandoned round's count was lost");
+        scheme.run_round(round);
+        assert_eq!(drops.load(Ordering::Relaxed), threshold + 20);
+    }
+
+    #[test]
+    fn take_round_now_always_starts_a_round() {
+        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        retire_node(&scheme, &drops);
+        let round = scheme
+            .take_round_now()
+            .expect("take_round_now returned None");
+        scheme.run_round(round);
+
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(scheme.rounds_in_progress(), 0);
+    }
+
+    #[test]
+    fn dropping_the_scheme_frees_what_is_left() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+            for _ in 0..5 {
+                retire_node(&scheme, &drops);
+            }
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 5);
+    }
+}

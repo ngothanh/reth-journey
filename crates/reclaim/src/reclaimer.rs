@@ -147,11 +147,17 @@ pub unsafe trait Reclaimer {
 
     fn tick(&self) -> Option<Round>;
 
-    fn run_round(&self, round: Round);
+    fn run_round(&self, round: Round) -> RoundReport;
 
     fn abandon_round(&self, round: Round);
 
     fn take_round_now(&self) -> Option<Round>;
 
     fn rounds_in_progress(&self) -> usize;
+}
+
+use std::any::Any;
+pub struct RoundReport {
+    pub panicked: usize,
+    pub first_panic: Option<Box<dyn Any + Send>>,
 }
