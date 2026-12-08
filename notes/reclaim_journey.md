@@ -1255,3 +1255,69 @@ branch is reached.
 | no `upgrade()` check in `Entry::drop` | Miri | "dangling reference (use-after-free)" |
 
 **State** — A5 done: 6 std tests (all also under Miri, no leaks), 3 loom models.
+
+## 43. The design pass that should have come first: a sketch is a contract (2026-12-05/06)
+
+**What happened** — B1 kept turning up problems only when the learner touched the code:
+`tick(&self)` could not feed `run_or_defer`; the trait bounds the constructors needed; a
+too-large warning the domain could not even see. The learner: "What you cannot answer, you
+need to tell me during the design phase, not till the implementation now… think not twice
+but as many times as you can… how can I give a contract to another team and a month later
+ask them to change." The cause was plain: the teacher had checked the sketch against
+itself, never walked it against the code that now existed. A second, code-grounded pass
+over every remaining path (inline, nested, offload, tick, cleanup, thread exit, teardown,
+`global`) found the rest in one batch, and the learner chose where there were real
+options.
+
+**`Tick::tick(self: Arc<Self>)`, derived backwards from ownership** —
+1. a tick must run its round through `run_or_defer`, so the thread is marked "in a round"
+   and rounds started by this round's `reclaim`s queue instead of nesting;
+2. `run_or_defer` takes `Box<dyn FnOnce()>` — `'static` — because a job may sit in
+   `DEFERRED` after the call returns, so it must own what it uses;
+3. owning a shared domain means owning an `Arc<Inner>`;
+4. the only party holding one at that moment is the executor, which upgraded its
+   `Weak<dyn Tick>` to call `tick`;
+5. so the executor hands that `Arc` over instead of lending `&self`.
+
+`&self` is a borrow that ends with the call, and a `&Inner` cannot be turned back into the
+`Arc` it lives in. `Arc<Self>` is a share of ownership: clone it into the job, and the
+domain stays alive while the job waits. The executor moves in the `Arc` it already
+upgraded, so the call costs nothing extra; one atomic increment when a due round's job
+takes its clone. `Arc<Self>` is an allowed receiver for trait objects, so `dyn Tick` and
+the executor's `tick.tick()` are unchanged. On the executor thread the job usually runs at
+once — but the type cannot know that, and the design must be correct for the case the
+type allows. Rejected: `Inner` holding a `Weak` to itself (an extra field, `new_cyclic`, an
+upgrade per tick, to rebuild an `Arc` the caller already had).
+
+**The other decisions of the pass** —
+- `too_large` counts *crossings* (≤ 100,000 → > 100,000), not every check above it, and
+  stays inside `Trigger`: the domain cannot see into the scheme, and widening the
+  `Reclaimer` trait for one warning was not worth it in C4 (a printed warning was rejected
+  too: a library should not write to stderr on its own).
+- The `cleanup` loom model runs on `FreeAll` + `Trigger`, not `Domain`: loom cannot see std
+  `Arc`'s ordering (entry 42), and the edge under test — `end_round` Release →
+  `owned_rounds` Acquire — lives in `Trigger`'s loom atomics.
+- Every constructor needs `R: Reclaimer + Send + Sync + 'static`: jobs are `'static`,
+  `RoundJob` crosses to the executor thread, `Inner` is shared. The learner's B1 routed
+  `new` through the same private `with` helper as the offload constructors, so a field is
+  added in one place; the old root tests moved from a dummy type to `Leak`.
+
+**`first_failure: Mutex<Option<Box<dyn Any + Send>>>`, each layer for a reason** —
+`Box<dyn Any + Send>` is exactly what `catch_unwind` returns and `resume_unwind` takes, so
+`cleanup()` re-raises the user's original panic untouched; `Send` because it may be caught
+on the executor thread and re-raised on another; `Option` because it is empty until the
+first failure, and `take()` empties it again; `Mutex` because several threads write it and
+another takes it, and a fat pointer (data + vtable, two words) cannot sit in one atomic. The
+learner asked whether it needs an `UnsafeCell` inside to be set: no — a `Mutex<T>` keeps its
+value in an `UnsafeCell<T>` already; the lock is what makes the `&mut` through `&self` safe.
+One rule follows: a later payload is dropped *after* the guard is released, because a panic
+while the lock is held poisons the `Mutex`, and `cleanup()` could no longer take the stored
+payload.
+
+**`run_caught` — one round, nothing escapes** — runs `scheme.run_round` under
+`catch_unwind`; `Ok(report)` → `record_failure(report.panicked, report.first_panic)`;
+`Err(p)` (the scheme itself panicked) → `record_failure(1, Some(p))`. It is a method of the
+domain's `Inner`, so a round of domain Y queued in domain X's flatten loop charges Y. The
+job given to `run_or_defer` therefore never panics, and `run_or_defer`'s failure list is a
+`debug_assert!`-empty backstop. Naming: it collides with the flattener's private
+`run_caught`; `run_and_record` was proposed.

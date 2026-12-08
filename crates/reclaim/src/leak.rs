@@ -39,11 +39,11 @@ unsafe impl Reclaimer for Leak {
         None
     }
 
-    fn run_round(&self, round: Round) -> RoundReport {
+    fn run_round(&self, _round: Round) -> RoundReport {
         unreachable!()
     }
 
-    fn abandon_round(&self, round: Round) {
+    fn abandon_round(&self, _round: Round) {
         unreachable!()
     }
 

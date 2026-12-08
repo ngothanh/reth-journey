@@ -10,7 +10,7 @@ pub trait Executor: Send + Sync + 'static {
 }
 
 pub trait Tick: Send + Sync {
-    fn tick(&self);
+    fn tick(self: Arc<Self>);
 }
 
 pub(crate) trait OffloadedJob: Send {
@@ -45,7 +45,7 @@ impl Drop for OffloadedRound {
     }
 }
 
-pub(crate) struct ThreadExecutor {
+pub struct ThreadExecutor {
     tx: Option<mpsc::Sender<OffloadedRound>>,
     thread: Option<JoinHandle<()>>,
     ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>>,
@@ -214,7 +214,7 @@ mod tests {
     struct CountingTick(AtomicUsize);
 
     impl Tick for CountingTick {
-        fn tick(&self) {
+        fn tick(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }

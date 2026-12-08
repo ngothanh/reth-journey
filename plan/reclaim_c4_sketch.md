@@ -15,6 +15,8 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-05 | **Design pass against the code (B1–B7)**, before B2. Learner's choices: (1) `Tick::tick(self: Arc<Self>)` — `run_or_defer` needs a `'static` job owning an `Arc<Inner>`, which `&self` can't give (rejected: `Inner` holding a `Weak` to itself); (2) `too_large` counts crossings (≤ 100,000 → > 100,000), stays inside `Trigger`, tested there (rejected: a `Reclaimer` getter; a printed warning). Forced by the code: (3) the `cleanup` loom model runs on `FreeAll` + `Trigger`; (4) the B2 `impl` holding `retire`/`dispatch` needs `R: Reclaimer + Send + Sync + 'static`; (5) `RoundReport.panic` → `panicked`; (6) the B3 chain test uses `FreeAll` period 0. No open questions remain for C4 | §4, §7, §9, tests | learner |
+| 2026-12-05 | §7 B1, as built: `new` goes through the same private `with(scheme, executor)` helper as the offload constructors, so all constructors need `R: Reclaimer + Send + Sync + 'static`; the root tests use `Leak` instead of a non-scheme | §7 | learner |
 | 2026-12-04 | §6: `FreeAll::new(threshold, period)` (the period lets a test make the deadline always past); piles are A5's `Arc<ThreadPiles>`; `free_every_pile` sums `free_all` over every pile, orphan included. Note: `Trigger` clamps any threshold below `THRESHOLD_FLOOR` (1000) up to it, so B3's "threshold 1" chain test needs another way to round (e.g. `take_round_now`) | §6 | learner ("you implement it") |
 | 2026-12-03 | §10 rewritten to match the built code: the orphan is boxed but **outside** the list (`Iter` = `piles` + `orphan_done`, no `PhantomData`); `in_used` stays `Relaxed` (everything handed over is atomic; loom green, not vacuous); code field names (`in_used`, `since_flushed`); `ThreadPile::new(in_used)` | §10 | learner ("you do it all") |
 | 2026-12-03 | §10: `ThreadPile::release(&self)` (private) — the `in_used` store, named; `Entry::drop` calls it. Lets the loom model test release → claim without thread exit (loom's `join` returns before thread-locals drop, and loom can't see std `Arc`'s ordering) | §10 | learner (yes) |
@@ -50,7 +52,7 @@ change is one line here, newest first.
 
 | # | Work | Done when | Est |
 |---|---|---|---:|
-| B1 | `Inner` fields (`Arc<dyn Executor>`), `new` / `with_offload` / `with_executor`, tick registration | builds; `with_executor` shares one thread | 0.75 h |
+| B1 ✅ | `Inner` fields (`Arc<dyn Executor>`), `new` / `with_offload` / `with_executor`, tick registration | builds; `with_executor` shares one thread | 0.75 h |
 | B2 | inline `dispatch`, `run_caught`, `record_failure` | 1,000 retires → 1,000 drops; a panic charged to its own domain | 1 h |
 | B3 | nested rounds (`try_defer`) | 10,000-long `ChainNode` chain, one round deep | 0.75 h |
 | B4 | offload `dispatch`, `RoundJob` | same drops on another thread; no self-send; `backlog_warnings`; abandoned round restores the count | 1.5 h |
@@ -113,7 +115,8 @@ pub(crate) struct Trigger {
     count: CachePadded<AtomicIsize>,        // retired, not yet freed; SIGNED
     due: CachePadded<AtomicU64>,            // a round runs once now ≥ due
     owned_rounds: CachePadded<AtomicUsize>, // owned and not finished (cleanup waits on it)
-    too_large: AtomicUsize,                 // times the count passed TOO_LARGE
+    too_large: AtomicUsize,                 // CROSSINGS: +1 only when count goes from ≤ TOO_LARGE
+                                            //   to > TOO_LARGE (old ≤ T && new > T), not per check
     period: u64,
 }
 
@@ -234,7 +237,7 @@ impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
     /// D5: called by the executor on its poll. Runs the round inline on the executor
     /// thread (run_or_defer + the offload policy), NOT through dispatch, which would
     /// offload it to the executor's own channel.
-    fn tick(&self) { /* if let Some(r) = scheme.tick() {
+    fn tick(self: Arc<Self>) { /* if let Some(r) = self.scheme.tick() { let inner = Arc::clone(&self);
                               let left = run_or_defer(… self.run_caught(r) …);   // item 2
                               debug_assert!(left.is_empty()) } */ }
 }
@@ -358,7 +361,7 @@ pub trait Executor: Send + Sync + 'static {
 }
 
 /// D5: what an executor ticks. Implemented by a domain's Inner.
-pub trait Tick: Send + Sync { fn tick(&self); }
+pub trait Tick: Send + Sync { fn tick(self: Arc<Self>); }   // owned: tick's round job must be 'static
 
 /// One owned round with two exits (D4). Crate-private: only a domain builds one.
 /// One owner of the `Round`; exactly one of the two methods ever runs.
@@ -493,11 +496,11 @@ over is `next`. `in_used`: `Relaxed` on both sides — everything the next owner
 | L34 | `cleanup()` called inside a round → panics with a clear message | std | no assert → deadlock (test times out) (item 4) |
 | L33 | an `OffloadedRound` dropped unrun → count restored, `rounds_in_progress` 0 | std | empty `Drop` → `cleanup` never returns (test times out) |
 | L33 | drop the domain → the executor thread exits (joined) | std | executor holds an `Arc` → never exits |
-| L34 | a round running on T2 while main calls `cleanup()` → all drops seen after it | loom | `owned_rounds` Relaxed / no wait → red |
+| L34 | a round running on T2 while main waits for `rounds_in_progress() == 0` → all drops seen after it. Modelled on `FreeAll` + `Trigger`, NOT `Domain` (loom can't see std `Arc` ordering; A5 test 7) | loom | `owned_rounds` Relaxed / no wait → red |
 | L34 | an offloaded round panics → `cleanup()` re-raises it; `failed_rounds() == 1` | std | — |
 | L35 | domain dropped with objects on the piles → all dropped; Miri no leaks | std + Miri | empty `Drop` → Miri `memory leaked` |
 | L35 | `Domain::<Leak>::global()` twice → same address | std | — |
-| L35 | count above 100,000 → one too-large warning | std | — |
+| L35 | count crosses 100,000 once, then more retires above it → `too_large == 1` (tested on `Trigger`, not through `Domain`) | std | count per check → more than 1 |
 
 ## Docs to write as you go
 

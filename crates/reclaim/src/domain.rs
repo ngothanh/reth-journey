@@ -1,10 +1,14 @@
 use crate::executor::Executor;
+use crate::flatten::run_or_defer;
 use crate::root::RootRegistry;
 use crate::sync::AtomicPtr;
 use crate::trigger::Round;
-use crate::{Reclaimer, Retirable, Root};
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use crate::{Reclaimer, Retirable, Root, ThreadExecutor, Tick};
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 pub struct Domain<R> {
     inner: Arc<Inner<R>>,
@@ -13,22 +17,68 @@ pub struct Domain<R> {
 struct Inner<R> {
     scheme: R,
     roots: RootRegistry,
-    executor: Option<Box<dyn Executor>>,
+    executor: Option<Arc<dyn Executor>>,
     backlog: AtomicUsize,
+    backlog_warnings: AtomicUsize,
+    failed_rounds: AtomicUsize,
+    failed_reclaims: AtomicUsize,
+    first_failure: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
+    /// A domain that runs its rounds inline: the thread whose `retire` starts a round
+    /// frees the objects itself, before `retire` returns.
+    ///
+    /// The time deadline is only checked when a thread's count is updated, once every 20
+    /// retires on that thread. A thread that stops retiring before its 20th leaves its
+    /// last objects on its pile until the next round of the domain, `cleanup()`, or the
+    /// domain is dropped. If you need a deadline that holds even when retires stop, use
+    /// [`Domain::with_offload`].
+    pub fn new(scheme: R) -> Self {
+        Self::with(scheme, None)
+    }
+
+    /// A domain with its own background thread: rounds are sent to that thread, so a
+    /// retiring thread only pays for one channel send.
+    ///
+    /// The thread also checks the deadline once a second, so retired objects are freed
+    /// within the period plus one poll (3 s by default) even when retires stop. The thread
+    /// stops when the domain is dropped.
+    pub fn with_offload(scheme: R) -> Self {
+        Self::with(scheme, Some(ThreadExecutor::spawn(Duration::from_secs(1))))
+    }
+
+    /// Like [`Domain::with_offload`], but on an executor shared with other domains: one
+    /// background thread runs the rounds and checks the deadlines of all of them.
+    ///
+    /// The deadline is the period plus the executor's poll. The executor holds only a weak
+    /// reference to each domain: it never keeps a domain alive.
+    pub fn with_executor(scheme: R, executor: Arc<dyn Executor>) -> Self {
+        Self::with(scheme, Some(executor))
+    }
+
+    fn with(scheme: R, executor: Option<Arc<dyn Executor>>) -> Self {
+        let inner = Arc::new(Inner {
+            scheme,
+            roots: RootRegistry::new(),
+            executor,
+            backlog: AtomicUsize::new(0),
+            backlog_warnings: AtomicUsize::new(0),
+            failed_rounds: AtomicUsize::new(0),
+            failed_reclaims: AtomicUsize::new(0),
+            first_failure: Mutex::new(None),
+        });
+
+        if let Some(ex) = &inner.executor {
+            let tick: Weak<Inner<R>> = Arc::downgrade(&inner);
+            ex.add_tick(tick);
+        }
+
+        Domain { inner }
+    }
 }
 
 impl<R> Domain<R> {
-    pub fn new(scheme: R) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                scheme,
-                roots: RootRegistry::new(),
-                executor: None,
-                backlog: AtomicUsize::new(0),
-            }),
-        }
-    }
-
     /// Declares `place` as a root of this domain and returns the root for it.
     ///
     /// A structure calls this once for each of its roots when it is built, for
@@ -55,6 +105,66 @@ impl<R> Domain<R> {
     pub fn remove_root<T>(&self, root: Root<T>) {
         self.inner.roots.remove(root.erase())
     }
+
+    /// How many of this domain's rounds had at least one `reclaim` that panicked.
+    ///
+    /// A panicking `reclaim` does not stop its round: the other objects are still freed.
+    /// The first panic is kept and re-raised by the next `cleanup()`.
+    pub fn failed_rounds(&self) -> usize {
+        self.inner.failed_rounds.load(Ordering::Relaxed)
+    }
+
+    /// How many `reclaim` calls panicked in this domain's rounds, over all rounds.
+    ///
+    /// One failed round can hold several: see [`Domain::failed_rounds`].
+    pub fn failed_reclaims(&self) -> usize {
+        self.inner.failed_reclaims.load(Ordering::Relaxed)
+    }
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
+    fn tick(self: Arc<Self>) {
+        if let Some(round) = self.scheme.tick() {
+            let failures = run_or_defer(Box::new(move || self.run_and_record(round)));
+            // `run_and_record` never panics, so nothing can fail here; non-empty is a bug.
+            debug_assert!(failures.is_empty());
+        }
+    }
+}
+
+impl<R: Reclaimer> Inner<R> {
+    fn run_and_record(&self, round: Round) {
+        match catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
+            Ok(report) => {
+                self.record_failure(report.panicked, report.first_panic);
+            }
+            Err(payload) => {
+                self.record_failure(1, Some(payload));
+            }
+        };
+    }
+
+    fn record_failure(&self, panicked: usize, payload: Option<Box<dyn Any + Send>>) {
+        if panicked == 0 {
+            return;
+        }
+        self.failed_rounds.fetch_add(1, Ordering::Relaxed);
+        self.failed_reclaims.fetch_add(panicked, Ordering::Relaxed);
+
+        let later = {
+            let mut slot = self.first_failure.lock().unwrap();
+            if slot.is_none() {
+                *slot = payload;
+                None
+            } else {
+                payload
+            }
+        };
+
+        if let Some(later) = later {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(later)));
+        }
+    }
 }
 
 impl<R> Clone for Domain<R> {
@@ -65,7 +175,7 @@ impl<R> Clone for Domain<R> {
     }
 }
 
-impl<R: Reclaimer> Domain<R> {
+impl<R: Reclaimer + 'static> Domain<R> {
     /// Gives a reader a guard from this domain's scheme.
     ///
     /// A reader takes one before it reads, and protects through a root with it.
@@ -98,14 +208,19 @@ impl<R: Reclaimer> Domain<R> {
         }
     }
 
-    pub fn dispatch(&self, round: Round) {
-        todo!()
+    fn dispatch(&self, round: Round) {
+        let inner = self.inner.clone();
+        let failures = run_or_defer(Box::new(move || inner.run_and_record(round)));
+        debug_assert!(failures.is_empty());
     }
 }
 
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use crate::test_support::{FreeAll, Node};
+    use crate::{Leak, OffloadedRound};
+    use Ordering::Relaxed;
 
     struct NotClone; // a scheme-like type that cannot be cloned
 
@@ -118,7 +233,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_declared_root_is_in_the_domain_until_removed() {
-        let domain = Domain::new(NotClone);
+        let domain = Domain::new(Leak::new());
         let head: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 
         // SAFETY: `head` lives to the end of this test and is not moved.
@@ -132,8 +247,8 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn two_domains_do_not_see_each_others_roots() {
-        let first = Domain::new(NotClone);
-        let second = Domain::new(NotClone);
+        let first = Domain::new(Leak::new());
+        let second = Domain::new(Leak::new());
         let head: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 
         // SAFETY: `head` lives to the end of this test and is not moved.
@@ -146,7 +261,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_clone_of_a_domain_sees_the_same_roots() {
-        let domain = Domain::new(NotClone);
+        let domain = Domain::new(Leak::new());
         let copy = domain.clone();
         let head: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -232,5 +347,119 @@ mod tests {
             // through it. Retired once, not used again.
             unsafe { domain.retire(node) };
         }
+    }
+
+    struct CountingExecutor {
+        counter: AtomicUsize,
+    }
+
+    impl Executor for CountingExecutor {
+        fn execute(&self, _round: OffloadedRound) {}
+
+        fn add_tick(&self, _tick: Weak<dyn Tick>) {
+            self.counter.fetch_add(1, Relaxed);
+        }
+    }
+
+    impl CountingExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                counter: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    /// Two domains given one executor both register a tick with it, and neither makes its
+    /// own: the test and the two domains are the executor's only three owners.
+    ///
+    /// Negative control (run 2026-12-08): without `add_tick` in `with`, ticks is 0, not 2.
+    #[test]
+    fn shared_executor() {
+        let executor = CountingExecutor::new();
+        let _d1 = Domain::with_executor(Leak::new(), executor.clone());
+        let _d2 = Domain::with_executor(Leak::new(), executor.clone());
+
+        assert_eq!(executor.counter.load(Relaxed), 2);
+        assert_eq!(Arc::strong_count(&executor), 3);
+    }
+
+    /// A scheme that does nothing (like `Leak`) and notes when it is dropped, so a test
+    /// can see that the domain owning it was really freed.
+    struct NoticesDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for NoticesDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    // SAFETY: it never frees anything, so it can never free an object a guard holds.
+    unsafe impl Reclaimer for NoticesDrop {
+        type Guard = crate::LeakGuard;
+
+        fn guard(&self) -> Self::Guard {
+            crate::LeakGuard {}
+        }
+
+        unsafe fn retire<T: Retirable>(&self, _obj: *mut T) -> Option<Round> {
+            None
+        }
+
+        fn tick(&self) -> Option<Round> {
+            None
+        }
+
+        fn run_round(&self, _round: Round) -> crate::RoundReport {
+            unreachable!("NoticesDrop never starts a round")
+        }
+
+        fn abandon_round(&self, _round: Round) {
+            unreachable!("NoticesDrop never starts a round")
+        }
+
+        fn take_round_now(&self) -> Option<Round> {
+            None
+        }
+
+        fn rounds_in_progress(&self) -> usize {
+            0
+        }
+    }
+
+    /// Dropping the last handle of a `with_offload` domain frees the domain, and with it the
+    /// executor: `ThreadExecutor::drop` joins its thread before `drop` returns. If anything
+    /// kept the domain alive (the executor holding an `Arc` to it instead of a `Weak`), the
+    /// scheme would never be dropped.
+    ///
+    /// Negative control (run 2026-12-08): keeping a hidden clone alive
+    /// (`std::mem::forget(domain.clone())`) fails with "the domain was kept alive".
+    #[test]
+    fn an_offload_domain_is_freed_and_its_thread_stops_when_dropped() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let domain = Domain::with_offload(NoticesDrop(dropped.clone()));
+
+        drop(domain); // returns only after the executor thread is joined
+
+        assert!(
+            dropped.load(Relaxed),
+            "the domain was kept alive after its last handle was dropped"
+        );
+    }
+
+    #[test]
+    fn correctly_dispatched() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let retire_one = |value: u64, domain: &Domain<FreeAll>| {
+            let node = Box::into_raw(Node::boxed(value, &drops));
+            unsafe { domain.retire(node) };
+        };
+        let domain = Domain::new(FreeAll::new(1000, Duration::from_secs(2).as_nanos() as u64));
+        (0..999).for_each(|i| {
+            retire_one(i, &domain);
+        });
+        assert_eq!(drops.load(Relaxed), 0);
+        retire_one(1000, &domain);
+
+        assert_eq!(drops.load(Relaxed), 1000);
     }
 }
