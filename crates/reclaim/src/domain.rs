@@ -453,7 +453,7 @@ mod tests {
             let node = Box::into_raw(Node::boxed(value, &drops));
             unsafe { domain.retire(node) };
         };
-        let domain = Domain::new(FreeAll::new(1000, Duration::from_secs(2).as_nanos() as u64));
+        let domain = Domain::new(FreeAll::new(1000, NEVER));
         (0..999).for_each(|i| {
             retire_one(i, &domain);
         });
