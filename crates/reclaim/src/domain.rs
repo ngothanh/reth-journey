@@ -218,7 +218,7 @@ impl<R: Reclaimer + 'static> Domain<R> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::test_support::{FreeAll, Node};
+    use crate::test_support::{Boom, FreeAll, Node, NEVER};
     use crate::{Leak, OffloadedRound};
     use Ordering::Relaxed;
 
@@ -461,5 +461,33 @@ mod tests {
         retire_one(1000, &domain);
 
         assert_eq!(drops.load(Relaxed), 1000);
+    }
+
+    #[test]
+    fn correctly_round_report_with_panic() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::new(FreeAll::new(1000, NEVER));
+        for i in 0..1000 {
+            if i == 100 || i == 500 || i == 900 {
+                let boom = Box::into_raw(Boom::boxed(&drops));
+                unsafe { domain.retire(boom) };
+            } else {
+                let node = Box::into_raw(Node::boxed(i, &drops));
+                unsafe { domain.retire(node) };
+            }
+        }
+
+        assert_eq!(drops.load(Relaxed), 1000);
+        assert_eq!(domain.failed_rounds(), 1);
+        assert_eq!(domain.failed_reclaims(), 3);
+
+        let payload = domain
+            .inner
+            .first_failure
+            .lock()
+            .unwrap()
+            .take()
+            .expect("no payload kept");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
     }
 }

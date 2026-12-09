@@ -477,6 +477,10 @@ Why this order and not another:
 - **P7** (§12) runs after P5 v1.5: it is P5's replicated state machine with a different application
   on top. Its order against P6 v1–v1.5 is **open** — decide when P5 v1 lands. Two pieces ride earlier
   rungs: the ledger primitives (P5 v0) and the `akechi` hooks in `sim`.
+- **2026-12-08: P3 is deferred to after P5, not cut.** Effective order: `concurrent` → P4 v0–v0.5 →
+  P1 → P2 → P4 v1–v1.5 → **P5 → P3**. Its hours go first to the Turso / Multigres backup track (§13).
+  P3's scope and estimate are unchanged; its order against P6 v1–v1.5 and P7 is open. The §8
+  milestone table still shows the old order and has not been recomputed.
 
 ### The PR track — visibility as a byproduct, not a second job
 
@@ -939,3 +943,92 @@ a permanent regression seed.
 ### Open decision
 
 P7 against P6 v1–v1.5 after P5 (§7). Both queue behind P5 and neither blocks the other.
+
+---
+
+## 13. Backup track: Turso and Multigres (added 2026-12-08)
+
+**Why it exists.** A job backup, reachable within about a year, that also feeds the tree. Nothing in
+§1–§12 is removed. One thing is deferred (P3, see §7) and one rule gets a scoped exception (below).
+
+**How the two map onto the tree**
+
+- **Turso** (`tursodatabase/turso`, Rust rewrite of SQLite, now part of Supabase) → **P1 `ethdb`**.
+  Pager, B-tree, WAL, MVCC and recovery are the same ground as P1 v1–v1.5. Read Turso's version of a
+  module right before writing your own.
+- **Multigres** (`multigres/multigres`, Go, Apache 2.0; consensus lives mainly in MultiOrch) →
+  **P5 `perp-dex-core`** and the consensus crates. You port the consensus core to Rust yourself;
+  that port is consensus-engine v0. Claude teaches and reviews, and writes none of the logic.
+
+**Exception to the PR-track rule (§7).** §7 says no PR hunting and no good-first-issue scanning. Turso
+is the one exception, because here the merged PRs are the goal, not a byproduct. It is limited to step
+T2 below. From T4 on, PRs come the §7 way: from mismatches found by Turso's simulator and by
+differential runs against SQLite.
+
+### Turso ladder, in hours, up to the application
+
+| Step | Work | Hours | Cumulative | Done when |
+|---|---|---:|---:|---|
+| **T0 Setup** | Check the Multiplier contract for IP / outside-work clauses. Clone, build, run unit tests, the simulator and the SQLite compatibility tests. Read `CONTRIBUTING.md` (including any rule on AI-assisted PRs) and the compatibility doc. Join the Discord. | 8 | 8 | Full test suite green locally |
+| **T1 Map** | Trace one `SELECT` and one `INSERT` from parser → bytecode → B-tree cursor → pager → WAL. One page of notes per layer. | 22 | 30 | You can explain the path with no code open |
+| **T2 First PRs** | 3 small merged PRs from `good first issue` / `compatibility` issues. Comment on the issue before starting. | 35 | 65 | **Gate A: 3 merged PRs** |
+| **T3 Storage reading** | B-tree, pager, WAL, MVCC read in full, each paired with the matching P1 design note. | 30 | 95 | A design note per module, usable as P1 input |
+| **T4 Storage PRs** | 2 medium merged PRs in storage / MVCC, sourced from simulator or differential-test failures. | 40 | 135 | **Gate B: 5 merged PRs, 2 in storage** |
+| **T5 One substantial piece** | One larger contribution in an area the open role names: the Postgres compatibility layer, or reliability / testing infrastructure. | 50 | 185 | Merged, and a maintainer would recognise the name |
+| **T6 Application** | CV, a short note to the maintainers, database deep-dive prep. | 15 | 200 | **Gate C: apply** |
+
+**Gates**
+
+- **Gate A (65 h), emergency-ready.** Thin, but you can apply if Multiplier becomes unworkable.
+- **Gate B (135 h), credible.** Earliest point worth applying by choice.
+- **Gate C (200 h), strong.** The planned application point.
+
+**Decided 2026-12-08: start 2026-12-09, steady pace, no sprint.**
+
+| | Hours/week | Covers |
+|---|---:|---|
+| Multiplier | unchanged | the normal working day |
+| Main line (§7 order) | 14 | `AsyncSemaphore` → `reclaim` → rest of `concurrent` + `time` → P4 v0–v0.5 |
+| Turso | 6 | T0 → T6, in two fixed 3-hour blocks, not daily slivers |
+| Multigres | 0 | until Gate A |
+
+**Calendar at 6 h/wk from 2026-12-09** (one week off for Tết counted)
+
+| Dates | Turso work | Cumulative |
+|---|---|---:|
+| 9–15 Dec 2026 | T0: contract search, clone, build, run all tests | 6 h |
+| 16–22 Dec | T0 finish (contributing guide, Discord); T1 start | 12 h |
+| 23 Dec – 12 Jan 2027 | T1: trace SELECT and INSERT, notes per layer | 30 h |
+| 13 Jan – early Mar | T2: three small PRs, one open at a time | **65 h, Gate A ≈ early Mar 2027** |
+| Mar – late May | T3 storage reading, T4 two storage PRs | **135 h, Gate B ≈ late May 2027** |
+| Jun – early Aug | T5 one substantial piece, T6 application | **200 h, Gate C ≈ early Aug 2027** |
+
+Optional boost, not taken by default: 10 Turso hours in each of the first two weeks pulls Gate A
+about three weeks earlier and costs the main line 8 h. After Gate A, Turso may drop to 4 h/wk if
+the main line is suffering; Gate C then moves to about Oct 2027.
+
+**Trust level.** These are guesses on an unfamiliar codebase with no ladder behind them; the 1.5–2×
+bias from §8 applies. Review latency is outside your control and is not counted. Re-estimate after T2,
+when there is a real hours-per-merged-PR number.
+
+**Cost to the main line.** 200 h is new work, about the size of P4 v0–v0.5. At 20 h/wk with 6 on
+Turso, the main line runs at 14 h/wk, so every milestone in §8 lands roughly 40% later in calendar
+terms until Gate C. T3 is partly P1 reading that would have been done anyway.
+
+### Multigres ladder (hours are rough; no dates)
+
+| Step | Work | Hours | Runs alongside |
+|---|---|---:|---|
+| **M0** | Enough Go to read it: goroutines, channels, context, interfaces, mapped to Rust | 10 | after Gate A |
+| **M1** | Theory: Raft, Paxos, Flexible Paxos, Sugu Sougoumarane's "Consensus algorithms at scale" series | 30 | P1 |
+| **M2** | Architecture: gateway, pooler, orchestrator, topology store; trace one write to durable commit | 15 | P1 |
+| **M3** | MultiOrch deep dive: election, failover, split-brain; one design note per part | 50 | P2 |
+| **M4** | Rust port of the consensus core, tested under `sim` | 100 | P4 v1–v1.5 |
+| **M5** | Upstream issues / PRs from what M3–M4 turn up | 20 | from M3 on |
+
+**Multigres does not start before Turso Gate A.** One outside codebase at a time until there are
+merged PRs in the first.
+
+**Weekly split after Gate A.** Main line 12 h, Turso 6 h, Multigres 2 h (M0 first); the calendar above
+assumes Turso stays at 6 h until Gate C. After Gate C, Turso drops to maintenance (~2 h) and the main
+line takes the hours back. Until Gate A: 14 / 6 / 0.

@@ -9,6 +9,8 @@ pub(crate) use loom::sync::Arc;
 pub(crate) use std::sync::Arc;
 use std::sync::Mutex;
 
+pub(crate) const NEVER: u64 = 3_600 * 1_000_000_000;
+
 /// Plays the role of a segment. `drops` counts how many times a node was
 /// really dropped, so a test can see whether `reclaim` freed it.
 pub(crate) struct Node {
@@ -22,6 +24,14 @@ pub(crate) struct Node {
 pub(crate) struct Pooled {
     pub(crate) link: RetireLink,
     pub(crate) pool: Arc<Mutex<Vec<PoolSlot>>>,
+}
+
+/// An object whose `reclaim` panics with "boom" — after freeing itself and counting the
+/// drop, like a real `reclaim` that frees its object and then fails on a later step. So a
+/// test sees whether the round survives the panic, not a leak.
+pub(crate) struct Boom {
+    pub(crate) link: RetireLink,
+    pub(crate) drops: Arc<AtomicUsize>,
 }
 
 /// The address of one `Pooled` object sitting in the pool.
@@ -70,9 +80,30 @@ unsafe impl Retirable for Node {
     }
 
     unsafe fn reclaim(ptr: *mut Self) {
-        unsafe {
-            drop(Box::from_raw(ptr));
-        }
+        drop(Box::from_raw(ptr));
+    }
+}
+
+unsafe impl Retirable for Boom {
+    fn retire_link(&self) -> &RetireLink {
+        &self.link
+    }
+
+    unsafe fn reclaim(ptr: *mut Self) {
+        // SAFETY: `ptr` came from `Boom::boxed` (a `Box`), and `reclaim` frees it once.
+        let boom = unsafe { Box::from_raw(ptr) };
+        boom.drops.fetch_add(1, Ordering::Relaxed);
+        drop(boom); // freed first: the panic below must not leak the object
+        panic!("boom");
+    }
+}
+
+impl Boom {
+    pub(crate) fn boxed(drops: &Arc<AtomicUsize>) -> Box<Boom> {
+        Box::new(Boom {
+            link: RetireLink::new(),
+            drops: Arc::clone(drops),
+        })
     }
 }
 
@@ -177,7 +208,7 @@ impl Drop for FreeAll {
 
 #[cfg(all(test, not(loom)))]
 mod free_all_tests {
-    use super::{FreeAll, Node};
+    use super::{Boom, FreeAll, Node, NEVER};
     use crate::trigger::THRESHOLD_FLOOR;
     use crate::{Reclaimer, Retirable, RetireLink};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -185,32 +216,11 @@ mod free_all_tests {
 
     /// A period no test lasts: no time round can start by itself. Not `PERIOD_NS` (2 s):
     /// under Miri, 1000 retires take longer than that, and a time round fired early.
-    const NEVER: u64 = 3_600 * 1_000_000_000;
 
     fn retire_node(scheme: &FreeAll, drops: &Arc<AtomicUsize>) -> Option<crate::trigger::Round> {
         let node = Box::into_raw(Node::boxed(0, drops));
         // SAFETY: `node` is new, never shared, and retired once here.
         unsafe { scheme.retire(node) }
-    }
-
-    /// Frees itself, then panics with "boom" (the object is freed first, so the panic does
-    /// not leak it).
-    struct Boom {
-        link: RetireLink,
-        drops: Arc<AtomicUsize>,
-    }
-
-    unsafe impl Retirable for Boom {
-        fn retire_link(&self) -> &RetireLink {
-            &self.link
-        }
-        unsafe fn reclaim(ptr: *mut Self) {
-            // SAFETY: `ptr` came from `Box::into_raw` and is freed once.
-            let boom = unsafe { Box::from_raw(ptr) };
-            boom.drops.fetch_add(1, Ordering::Relaxed);
-            drop(boom);
-            panic!("boom");
-        }
     }
 
     #[test]
@@ -244,10 +254,7 @@ mod free_all_tests {
         for i in 0..10 {
             if i % 3 == 0 && i > 0 {
                 // objects 3, 6 and 9 panic in `reclaim`
-                let boom = Box::into_raw(Box::new(Boom {
-                    link: RetireLink::new(),
-                    drops: drops.clone(),
-                }));
+                let boom = Box::into_raw(Boom::boxed(&drops));
                 // SAFETY: `boom` is new, never shared, and retired once here.
                 assert!(unsafe { scheme.retire(boom) }.is_none());
             } else {
