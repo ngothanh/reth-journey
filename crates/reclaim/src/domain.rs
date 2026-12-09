@@ -1,5 +1,5 @@
 use crate::executor::Executor;
-use crate::flatten::run_or_defer;
+use crate::flatten::{run_or_defer, try_defer};
 use crate::root::RootRegistry;
 use crate::sync::AtomicPtr;
 use crate::trigger::Round;
@@ -209,9 +209,7 @@ impl<R: Reclaimer + 'static> Domain<R> {
     }
 
     fn dispatch(&self, round: Round) {
-        let inner = self.inner.clone();
-        let failures = run_or_defer(Box::new(move || inner.run_and_record(round)));
-        debug_assert!(failures.is_empty());
+        todo!()
     }
 }
 
@@ -278,7 +276,14 @@ mod tests {
     #[cfg(debug_assertions)]
     mod retire_check {
         use super::*;
-        use crate::{Leak, RetireLink};
+        use crate::RetireLink;
+
+        /// A domain that frees what was retired when it is dropped: one retire starts no
+        /// round, so the node waits on its pile and `FreeAll`'s `Drop` frees it. (A
+        /// `Domain<Leak>` here leaked the node on purpose, and Miri reported it.)
+        fn freeing_domain() -> Domain<FreeAll> {
+            Domain::new(FreeAll::new(THRESHOLD_FLOOR, NEVER))
+        }
         use std::ptr::null_mut;
 
         /// Plays the role of a segment.
@@ -308,7 +313,7 @@ mod tests {
 
         #[test]
         fn retiring_an_object_no_root_holds_is_fine() {
-            let domain = Domain::new(Leak::new());
+            let domain = freeing_domain();
             let node = Node::new_raw();
             let head = AtomicPtr::new(node);
             // SAFETY: `head` lives to the end of this test and is not moved.
@@ -325,21 +330,35 @@ mod tests {
         #[test]
         #[should_panic(expected = "Rule 1 is broken")]
         fn retiring_an_object_a_root_still_holds_panics() {
-            let domain = Domain::new(Leak::new());
+            let domain = freeing_domain();
             let node = Node::new_raw();
             let head = AtomicPtr::new(node);
             // SAFETY: `head` lives to the end of this test and is not moved.
             let _root = unsafe { domain.declare_root(&head) };
 
+            // The check panics before the scheme sees the node, so nothing will free it:
+            // this guard does, while the panic unwinds. If `retire` returned instead (the
+            // check is broken), the scheme owns the node, so the guard is forgotten.
+            struct FreeOnUnwind(*mut Node);
+            impl Drop for FreeOnUnwind {
+                fn drop(&mut self) {
+                    // SAFETY: reached only by unwinding out of `retire`, which panicked
+                    // before handing the node to the scheme; nothing else frees it.
+                    unsafe { drop(Box::from_raw(self.0)) };
+                }
+            }
+            let guard = FreeOnUnwind(node);
+
             // The bug this check is for: `head` still holds the node.
             // SAFETY: none. This call breaks the first promise on purpose;
             // the check must stop it before the scheme sees the node.
             unsafe { domain.retire(node) };
+            std::mem::forget(guard);
         }
 
         #[test]
         fn a_removed_root_is_not_looked_at() {
-            let domain = Domain::new(Leak::new());
+            let domain = freeing_domain();
             let node = Node::new_raw();
             let head = AtomicPtr::new(node);
             // SAFETY: `head` lives to the end of this test and is not moved.
@@ -497,7 +516,11 @@ mod tests {
 
     /// Builds a chain of `len` nodes in `domain` and returns its head. Each node, when
     /// freed, retires the next one into the same domain.
-    fn build_chain(len: usize, domain: &Domain<FreeAll>, drops: &Arc<AtomicUsize>) -> *mut ChainNode {
+    fn build_chain(
+        len: usize,
+        domain: &Domain<FreeAll>,
+        drops: &Arc<AtomicUsize>,
+    ) -> *mut ChainNode {
         let mut next: *mut ChainNode = std::ptr::null_mut();
         for _ in 0..len {
             next = Box::into_raw(Box::new(ChainNode {
@@ -526,8 +549,9 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let domain = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
 
-        let heads: Vec<*mut ChainNode> =
-            (0..CHAINS).map(|_| build_chain(LEN, &domain, &drops)).collect();
+        let heads: Vec<*mut ChainNode> = (0..CHAINS)
+            .map(|_| build_chain(LEN, &domain, &drops))
+            .collect();
         for head in heads {
             // SAFETY: a head is reachable from no root, retired once, and not used again.
             unsafe { domain.retire(head) };
@@ -559,7 +583,11 @@ mod tests {
             unsafe { x.retire(object) };
         }
 
-        assert_eq!(drops.load(Relaxed), 40, "20 objects in X, then 20 Booms in Y");
+        assert_eq!(
+            drops.load(Relaxed),
+            40,
+            "20 objects in X, then 20 Booms in Y"
+        );
         assert_eq!(y.failed_rounds(), 1);
         assert_eq!(y.failed_reclaims(), 20);
         assert_eq!(x.failed_rounds(), 0, "Y's failures were charged to X");

@@ -15,6 +15,8 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-09 | **Executor contract** (learner, at B4): behavior the domain relies on is written into the `Executor` trait — never waits in `execute`; a job started inside a running job runs after it, never nested; at most once, dropped = abandoned; weak ticks; jobs never panic. Flattening becomes the `InlineExecutor`'s way of meeting it (`flatten.rs`, `run_or_defer`, `try_defer` removed); `Domain::new` = `InlineExecutor`, `executor: Arc<dyn Executor>` (no `Option`); `dispatch` = backlog + `execute`; `tick`/`cleanup` go through `execute` too; a domain-level `IN_ROUND` flag (set in `run_and_record`) keeps `cleanup` from waiting on itself. `OffloadedRound`/`OffloadedJob` → `Job`/`JobBody`. Rejected: keeping `flatten.rs` with a two-branch `dispatch`. Supersedes the `try_defer` placement and the earlier B4 notes on `dispatch` | §7, §8, §9, B4, tests | learner |
+| 2026-12-09 | B4 design pass: `backlog` = offloaded rounds **waiting** (not yet started) — a `RoundJob` decrements it first thing in `run` and `abandon` (learner's choice; rejected: decrement after the round finishes). The `try_defer` job calls `run_and_record` directly (it only runs inside a flatten loop) and need not be `Send`. B4 tests: offload frees on another thread (test thread's `max_chain_depth() == 0`); a counting executor around `ThreadExecutor` sees exactly 1 `execute` for 20 chains (nested rounds queued, not sent); a holding executor (keeps `OffloadedRound`s unrun) gives `backlog_warnings == 1` at the 11th send, and dropping its rounds abandons them (count restored, `rounds_in_progress == 0`); a `wait_until` helper until `cleanup()` exists (B6) | §7, tests | learner |
 | 2026-12-09 | B3/B4 split: `try_defer` moves to B4 — in inline mode `run_or_defer` already queues a round started inside a round, so `try_defer` only changes the offload path (no send to the executor / its own channel from inside a round). B3 = `ChainNode` + nesting tests. Chain test = 20 chains × 500: a single chain stalls (one push per round, count updates every 20th push). Depth measured by a thread-local counter in `reclaim` | build order, B3, B4 | learner |
 | 2026-12-05 | **Design pass against the code (B1–B7)**, before B2. Learner's choices: (1) `Tick::tick(self: Arc<Self>)` — `run_or_defer` needs a `'static` job owning an `Arc<Inner>`, which `&self` can't give (rejected: `Inner` holding a `Weak` to itself); (2) `too_large` counts crossings (≤ 100,000 → > 100,000), stays inside `Trigger`, tested there (rejected: a `Reclaimer` getter; a printed warning). Forced by the code: (3) the `cleanup` loom model runs on `FreeAll` + `Trigger`; (4) the B2 `impl` holding `retire`/`dispatch` needs `R: Reclaimer + Send + Sync + 'static`; (5) `RoundReport.panic` → `panicked`; (6) the B3 chain test uses `FreeAll` period 0. No open questions remain for C4 | §4, §7, §9, tests | learner |
 | 2026-12-05 | §7 B1, as built: `new` goes through the same private `with(scheme, executor)` helper as the offload constructors, so all constructors need `R: Reclaimer + Send + Sync + 'static`; the root tests use `Leak` instead of a non-scheme | §7 | learner |
@@ -56,7 +58,7 @@ change is one line here, newest first.
 | B1 ✅ | `Inner` fields (`Arc<dyn Executor>`), `new` / `with_offload` / `with_executor`, tick registration | builds; `with_executor` shares one thread | 0.75 h |
 | B2 ✅ | inline `dispatch`, `run_caught`, `record_failure` | 1,000 retires → 1,000 drops; a panic charged to its own domain | 1 h |
 | B3 ✅ | nested rounds: `ChainNode` + a type that retires a `Boom` into another domain (no `dispatch` change: `run_or_defer` already queues a round started inside a round) | 20 chains × 500 (a multiple of BATCH; period 0) → all 10,000 freed, max `reclaim` depth 1; X's round starts Y's, Y's panics → charged to Y | 0.75 h |
-| B4 | `try_defer` + offload `dispatch`, `RoundJob` | same drops on another thread; no self-send; `backlog_warnings`; abandoned round restores the count | 1.5 h |
+| B4 | executor contract: `InlineExecutor` replaces `flatten.rs`; `Job`/`JobBody` (renamed); `executor` no longer `Option`; `dispatch` = backlog + `execute`; `RoundJob`; `IN_ROUND` flag moves into `run_and_record` | inline tests (B2, B3) still green, B3 control = `InlineExecutor` without its queue → depth 500; offload frees on another thread; a counting executor sees every round once; a holding executor → `backlog_warnings == 1` at the 11th, dropped jobs abandon (count restored, `rounds_in_progress == 0`) | 2 h |
 | B5 | `impl Tick for Inner` | slow retirer freed within period + poll; two domains share one executor | 1 h |
 | B6 | `cleanup()` | loom `owned_rounds` Release/Acquire; stored panic re-raised; inside a round → panics | 2 h |
 | B7 | teardown, `global()`, too-large warning, journal | Miri no leaks; same `global()` twice | 2 h |
@@ -215,198 +217,157 @@ pub(crate) struct ChainNode { link: RetireLink, child: *mut ChainNode,
 // a chain test must end with domain.cleanup(), not rely on teardown.
 ```
 
-## 7. `domain.rs` — who pays (L28, L33–L35)
+## 7. `domain.rs` — who pays (L28, L33–L35) — rewritten 2026-12-09 (executor contract)
+
+Every round goes through the domain's executor; the domain never decides "inline or
+offload" itself. `Domain::new` uses an `InlineExecutor`, so `executor` is never `None`.
 
 ```rust
 struct Inner<R> {
     scheme: R,
     roots: RootRegistry,                                 // ✅ C1, debug only
-    executor: Option<Arc<dyn Executor>>,                 // None = inline; Arc = shareable
-    backlog: AtomicUsize,                                // offloaded, not yet run
+    executor: Arc<dyn Executor>,                         // InlineExecutor or ThreadExecutor or the app's
+    backlog: AtomicUsize,                                // jobs handed to the executor, not yet started
     backlog_warnings: AtomicUsize,                       // item 8: times backlog went above 10
-    failed_rounds: AtomicUsize,                          // D2: rounds with ≥ 1 panic
-    failed_reclaims: AtomicUsize,                        // 2026-11-27: reclaims that panicked
-    first_failure: Mutex<Option<Box<dyn Any + Send>>>,   // D2 + item 2: both paths; cleanup re-raises
+    failed_rounds: AtomicUsize,                          // ✅ D2: rounds with ≥ 1 panic
+    failed_reclaims: AtomicUsize,                        // ✅ reclaims that panicked
+    first_failure: Mutex<Option<Box<dyn Any + Send>>>,   // ✅ cleanup re-raises it
 }
 
 // Item 6 — precondition of teardown (C5 requirement, nothing to do in C4): a scheme's guard
-// must hold an Arc that keeps the scheme alive (hazard pointers: an Arc to the scheme).
-// Teardown frees without a scan because no reader can exist; that is only true if no guard
-// can outlive the domain. FreeAll's and Leak's guards protect nothing, so C4 is unaffected.
+// must hold an Arc that keeps the scheme alive. FreeAll's and Leak's guards protect nothing.
+
+impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
+    pub fn new(scheme: R) -> Self;                                      // with(scheme, InlineExecutor)
+    pub fn with_offload(scheme: R) -> Self;                             // with(scheme, ThreadExecutor 1 s)
+    pub fn with_executor(scheme: R, shared: Arc<dyn Executor>) -> Self;
+    fn with(scheme: R, executor: Arc<dyn Executor>) -> Self;            // ✅ builds Inner, THEN
+                                                                        //   executor.add_tick(weak)
+    pub fn failed_rounds(&self) -> usize;                               // ✅
+    pub fn failed_reclaims(&self) -> usize;                             // ✅
+
+    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T);             // ✅ root check; scheme.retire;
+                                                                        //   Some(round) → dispatch
+    /// The whole decision: hand the round to the executor. Its contract (§9) covers a round
+    /// started inside a round (queued after it, never nested) and never blocks.
+    fn dispatch(&self, round: Round) {
+        // backlog += 1; if it is now > 10 { backlog_warnings += 1 }
+        // self.inner.executor.execute(Job::new(RoundJob { weak: Arc::downgrade(&self.inner), round }))
+    }
+
+    /// L34: returns when everything retired before the call is freed.
+    pub fn cleanup(&self) {
+        // assert!(!in_round(), "`cleanup` called inside a round …")   — would wait for itself
+        // if let Some(r) = scheme.take_round_now() { dispatch(r) }    — always Some (item 3)
+        // while scheme.rounds_in_progress() > 0 { backoff }            — Acquire; pairs with end_round
+        // if let Some(p) = first_failure.take() { resume_unwind(p) }
+    }
+}
+
+/// The domain's job: one owned round, handed to an executor.
+struct RoundJob<R> { weak: Weak<Inner<R>>, round: Round }
+impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
+    fn run(self: Box<Self>) {     // let Some(inner) = weak.upgrade() else { return };  dead domain
+                                  // backlog -= 1;  inner.run_and_record(round)
+    }
+    fn abandon(self: Box<Self>) { // let Some(inner) = weak.upgrade() else { return };
+                                  // backlog -= 1;  inner.scheme.abandon_round(round)
+    }
+}
+// (the upgraded Arc may be the last: Inner can drop on the executor thread)
 
 impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
-    /// D5: called by the executor on its poll. Runs the round inline on the executor
-    /// thread (run_or_defer + the offload policy), NOT through dispatch, which would
-    /// offload it to the executor's own channel.
-    fn tick(self: Arc<Self>) { /* if let Some(r) = self.scheme.tick() { let inner = Arc::clone(&self);
-                              let left = run_or_defer(… self.run_caught(r) …);   // item 2
-                              debug_assert!(left.is_empty()) } */ }
+    /// D5: called by a ThreadExecutor on its poll (an InlineExecutor never ticks).
+    fn tick(self: Arc<Self>) { /* if let Some(r) = self.scheme.tick() { dispatch-like: backlog,
+                                   self.executor.execute(Job::new(RoundJob { weak, r })) } */ }
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
-    pub fn new(scheme: R) -> Self;                                      // ✅ exists — inline
-    pub fn with_offload(scheme: R) -> Self;                             // private ThreadExecutor, poll 1 s
-    pub fn with_executor(scheme: R, shared: Arc<dyn Executor>) -> Self; // shared executor
-    // both: executor.add_tick(Arc::downgrade(&inner)) AFTER Arc::new returns — not inside
-    // Arc::new_cyclic (a tick during construction would see the domain as dead) (D5)
-    pub fn failed_rounds(&self) -> usize;                               // D2
-    pub fn failed_reclaims(&self) -> usize;                             // 2026-11-27
-
-    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {           // ✅ exists, L28:
-        // debug root check (C1)
-        // if let Some(round) = scheme.retire(obj) { self.dispatch(round) }
-    }
-
-    fn dispatch(&self, round: Round) {
-        // L28: scheme.run_round(round)                          (a direct call first)
-        // L33 (D3 + item 1: try_defer hands back the VALUE, so the Round is still ours):
-        //   let inner = Arc::clone(&self.inner);
-        //   let Some(round) = flatten::try_defer(round, move |r| inner.run_caught(r)) else {
-        //       return;                                         // in a round: queued, runs after it
-        //   };
-        //   match &self.inner.executor {
-        //       Some(ex) => { if backlog.fetch_add(1, Relaxed) + 1 > 10 { backlog_warnings += 1 }
-        //                     ex.execute(OffloadedRound::new(RoundJob {
-        //                         weak: Arc::downgrade(&self.inner), round })) }
-        //       None     => { let inner = Arc::clone(&self.inner);
-        //                     let left = flatten::run_or_defer(Box::new(move || inner.run_caught(round)));
-        //                     debug_assert!(left.is_empty()) }  // backstop: every job catches its own
-        //   }
-        // RoundJob<R> { weak: Weak<Inner<R>>, round: Round } implements OffloadedJob (§9):
-        //   run:     let Some(inner) = weak.upgrade() else { return };      // dead domain
-        //            let left = flatten::run_or_defer(… inner.run_caught(round) …);
-        //            debug_assert!(left.is_empty());
-        //            inner.backlog.fetch_sub(1, Relaxed);
-        //   abandon: let Some(inner) = weak.upgrade() else { return };      // D4: never ran
-        //            inner.scheme.abandon_round(round);
-        //            inner.backlog.fetch_sub(1, Relaxed);
-        // (the upgraded Arc may be the last: Inner can drop on the executor thread)
-    }
+impl<R: Reclaimer> Inner<R> {
+    /// ✅ One round; nothing escapes. Sets the thread-local IN_ROUND flag for its duration
+    /// (saving and restoring the previous value: rounds of different executors can nest one
+    /// level, see §8), so `cleanup()` can refuse to run inside a round.
+    fn run_and_record(&self, round: Round);
+    fn record_failure(&self, panicked: usize, payload: Option<Box<dyn Any + Send>>);   // ✅
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
-    /// Item 2: runs one round and charges a panic to THIS domain, whichever thread's
-    /// flatten loop runs it (a round of domain Y can be queued in domain X's loop).
-    fn run_caught(&self, round: Round) {
-        // match catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
-        //     Ok(report) => self.record_failure(report.panicked, report.first_panic),
-        //     Err(p)     => self.record_failure(1, Some(p)),   // a bug in the scheme itself
-        // }
-    }
-
-    /// D2 as revised by item 2 and 2026-11-27 — the one failure policy, every path:
-    /// if panicked > 0: failed_rounds += 1, failed_reclaims += panicked, and keep the payload
-    /// in first_failure if it is empty. No immediate re-raise (not inline, never on the
-    /// executor thread); cleanup() re-raises it. No automatic re-run.
-    fn record_failure(&self, panicked: usize, payload: Option<Box<dyn Any + Send>>);
-}
-
-impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
-
-    /// L34: returns when everything reclaimable at the call is freed.
-    pub fn cleanup(&self) {
-        // flatten::assert_not_in_round("cleanup")                  — item 4: would deadlock
-        // if let Some(r) = scheme.take_round_now() { run_or_defer(… inner.run_caught(r) …) }
-        //                                                            (always Some with a Trigger, item 3)
-        // while scheme.rounds_in_progress() > 0 { backoff }        — Acquire; pairs with end_round
-        // if let Some(p) = first_failure.take() { resume_unwind(p) }   — D2 / item 2
-        // (takes every thread's pile, partial and uncounted ones included: they are visible)
-    }
-}
+// thread_local! { IN_ROUND: Cell<bool> }  — loom's under cfg(loom); try_with everywhere
+// (false when gone, at thread exit). Domain-level: true on ANY thread running ANY round.
 
 impl Domain<Leak> {
-    pub fn global() -> &'static Domain<Leak>;   // L35: static OnceLock; never dropped;
-}                                               //   one per concrete scheme
+    pub fn global() -> &'static Domain<Leak>;   // L35: static OnceLock; never dropped
+}
 ```
 
-## 8. `flatten.rs` ✅ (L32), plus `try_defer` (L33, D3)
+## 8. `InlineExecutor` (in `executor.rs`) — replaces `flatten.rs` (rewritten 2026-12-09)
+
+The flattener is no longer a separate mechanism: it is how the inline executor meets the
+contract's point 2. `flatten.rs`, `run_or_defer`, `try_defer`, `assert_not_in_round` and
+`Failed` are removed.
 
 ```rust
-thread_local! { IS_IN_ROUND: Cell<bool>;  DEFERRED: RefCell<VecDeque<Box<dyn FnOnce()>>> }
-// loom's thread_local! under cfg(loom)
+/// Runs each job on the calling thread. A job started while this thread is already running
+/// one (a round that starts a round) is queued and runs right after it — never nested — so
+/// the stack stays one round deep at any chain length. Has no timer: `add_tick` drops the
+/// tick (inline mode has no deadline when retires stop; documented on `Domain::new`).
+pub(crate) struct InlineExecutor;
 
-/// A job that panicked: its payload, for whoever decides what happens next.
-pub(crate) struct Failed { pub(crate) payload: Box<dyn Any + Send> }
-
-/// ✅ The only way to run a round. Inside a round: queue `job`, return empty. Otherwise run
-/// `job`, then every queued job, each under catch_unwind; return the ones that panicked.
-#[must_use] pub(crate) fn run_or_defer(job: Box<dyn FnOnce()>) -> Vec<Failed>;
-
-/// L33, D3 + item 1: inside a round, queue `job(value)` and return None; otherwise hand the
-/// VALUE back (not a boxed job), so the caller still owns it and may offload it. A value
-/// handed back proves this thread is not in a round.
-pub(crate) fn try_defer<T: 'static>(value: T, job: impl FnOnce(T) + 'static) -> Option<T>;
-
-/// Item 4: panics with "`what` called inside a round on this thread" (cleanup would deadlock).
-pub(crate) fn assert_not_in_round(what: &str);
-
-// Item 5: every thread_local access uses try_with. During thread exit (a TLS destructor
-// that retires), the flag and queue may already be gone: run_or_defer then runs the job
-// directly, try_defer hands the value back, assert_not_in_round does nothing.
-// private: fn is_in_round() -> bool; struct ClearOnExit (clears the flag in Drop)
-// rule: DEFERRED is never borrowed while a job runs (a job may call run_or_defer)
+thread_local! { RUNNING: Cell<bool>;  QUEUE: RefCell<VecDeque<Job>> }   // per THREAD, shared by
+                                                                        // every InlineExecutor
+impl Executor for InlineExecutor {
+    fn execute(&self, job: Job) {
+        // RUNNING → QUEUE.push_back(job) (QUEUE gone at thread exit → job.run() now)
+        // else    → RUNNING = true (guard clears it on exit); job.run(); then pop+run until empty
+        // rule: QUEUE is never borrowed while a job runs (a job may call execute)
+    }
+    fn add_tick(&self, _tick: Weak<dyn Tick>) {}
+}
 ```
 
-## 9. `executor.rs` — offload (L31, L33)
+Cross-executor nesting is bounded: a ThreadExecutor job that starts an inline domain's round
+runs it at once (that thread is not RUNNING an inline job) — one extra level, and that
+round's own nested rounds queue behind it. Each executor adds at most one level.
+
+## 9. `executor.rs` — the contract (L31, L33) — rewritten 2026-12-09
 
 ```rust
-// Item 7 (visibility): Executor, Tick, OffloadedRound, ThreadExecutor are `pub` — an
-// application implements Executor, and OffloadedRound appears in its signature.
-// OffloadedJob is `pub(crate)` — only a domain builds one.
-
-/// The application chooses where offloaded rounds run (folly's set_executor).
+/// Runs a domain's rounds and calls its ticks.
+///
+/// Contract — every implementation must:
+/// 1. never wait in `execute` for other jobs: queue the job, or run it right away;
+/// 2. accept `execute` from inside a job it is running: that job runs after the current
+///    one, never nested inside it;
+/// 3. run each job at most once; a job dropped without running is abandoned (by its Drop);
+/// 4. hold ticks only as `Weak`, call `tick` from time to time (or never), drop dead ones.
+/// A job never panics (the domain catches and records everything inside it), so an
+/// executor needs no `catch_unwind`.
 pub trait Executor: Send + Sync + 'static {
-    fn execute(&self, round: OffloadedRound);
-    /// D5, required: tick `tick` on every poll while it upgrades; drop it once it doesn't.
+    fn execute(&self, job: Job);
     fn add_tick(&self, tick: Weak<dyn Tick>);
 }
 
-/// D5: what an executor ticks. Implemented by a domain's Inner.
-pub trait Tick: Send + Sync { fn tick(self: Arc<Self>); }   // owned: tick's round job must be 'static
+pub trait Tick: Send + Sync { fn tick(self: Arc<Self>); }      // ✅
 
 /// One owned round with two exits (D4). Crate-private: only a domain builds one.
-/// One owner of the `Round`; exactly one of the two methods ever runs.
-pub(crate) trait OffloadedJob: Send {
-    fn run(self: Box<Self>);        // run_or_defer(run_caught) · backlog − 1
-    fn abandon(self: Box<Self>);    // abandon_round (count restored) · backlog − 1
-}
+pub(crate) trait JobBody: Send { fn run(self: Box<Self>); fn abandon(self: Box<Self>); }
 
-/// One owned round, type-erased: a `dyn Executor` receives it without knowing the scheme.
-pub struct OffloadedRound { job: Option<Box<dyn OffloadedJob>> }
-impl OffloadedRound {
-    pub(crate) fn new(job: impl OffloadedJob + 'static) -> Self;   // Some(Box::new(job))
-    /// The executor calls this.
-    pub fn run(mut self);           // if let Some(job) = self.job.take() { job.run() }
-}
-impl Drop for OffloadedRound {
-    // D4: if let Some(job) = self.job.take() { job.abandon() }  — it never ran (send failed,
-    // or a custom executor dropped it). `take()` is why `job` is an Option: a type with Drop
-    // cannot have a field moved out of it (E0509). Nothing runs a round inside Drop.
-}
-// (changed 2026-11-26: a trait with two methods instead of FnOnce(Run) + enum Run)
+/// What an executor receives: run it once, or drop it (= abandon). Renamed from
+/// `OffloadedRound` — it is not always offloaded now.
+pub struct Job { body: Option<Box<dyn JobBody>> }
+impl Job { pub(crate) fn new(body: impl JobBody + 'static) -> Self; pub fn run(mut self); }
+impl Drop for Job { /* body.take() → abandon */ }
 
-/// Built in (the default of with_offload): one thread + std::sync::mpsc.
-pub struct ThreadExecutor {
-    tx: Option<mpsc::Sender<OffloadedRound>>,    // None once drop starts
-    thread: Option<JoinHandle<()>>,
-    ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>>,      // one per registered domain; shared with the
-                                                 // thread (approved 2026-11-26)
-}
-impl ThreadExecutor { pub fn spawn(poll: Duration) -> Arc<Self>; }   // poll ≠ period: each
-                                                                     // Trigger keeps its own due
-impl Executor for ThreadExecutor { /* execute: tx.send; add_tick: push */ }
-// thread loop: recv_timeout(poll) → Ok(job) = job.run(); Timeout = tick every live
-//              registered domain, `retain` only the ones that upgrade
-impl Drop for ThreadExecutor {
-    // runs when the LAST Arc drops (several domains may share it);
-    // drop tx (the thread's recv ends); join — UNLESS this is the executor thread itself
-}
-// later (PRODUCT_TREE.md §9, item 3): std::sync::mpsc → the bounded channel in
-// concurrent-utils; a full channel then runs the round inline.
+/// ✅ One thread + unbounded std::sync::mpsc. Point 2 holds by construction: a job sent from
+/// inside a job lands at the back of the channel. Point 1: an unbounded send never waits.
+pub struct ThreadExecutor { tx, thread, ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>> }
+// loop: recv_timeout → job.run(); tick every live domain after each message / on timeout
+// Drop: close tx; join unless on the executor thread itself
 ```
 
-While an offloaded round waits in the channel it is still *owned*, so
-`rounds_in_progress()` covers it — `cleanup()` needs no separate backlog check.
+While a job waits it is still *owned* (a Round), so `rounds_in_progress()` covers it.
+
+**Constraint for the later bounded channel (PRODUCT_TREE.md §9, not C4):** when full, it may
+not wait (point 1) and may not run the job nested inside a running job (point 2); from inside
+its own job it must queue past the bound instead.
 
 ## 10. `thread_piles.rs` ✅ — each thread's own pile, visible to every round (L30; D7, D8)
 
@@ -479,7 +440,7 @@ over is `next`. `in_used`: `Relaxed` on both sides — everything the next owner
 | L28 | **update** the give-back test (item 3): a time round with count −2 now RUNS (taken −1); `take_now` with count 0 returns a round | std | old give-back code → no round |
 | ✅ L29 | two threads cross the threshold → exactly one owner | loom | CAS → load + store → two owners |
 | ✅ L29 | bench: per object / per chain / clock / control | bench | — (recorded in `benches/trigger.rs`) |
-| ✅ L32 | depth 1 on a 10,000 chain; FIFO; defer-more; `[A, panic, B]`; inner call empty | std + Miri | direct call → depth 10,001 |
+| L32 → B4 | `InlineExecutor`: depth 1 on a long chain; FIFO; a job queued from inside a job runs after it; thread-exit fallback runs the job (no abort) — the old `flatten.rs` tests, rewritten against `execute` | std + Miri | `InlineExecutor` without its queue → depth ≈ chain length |
 | L28 | 1,000 retires through `Domain<FreeAll>` → 1,000 drops; 999 → 0 | std | `Domain::retire` ignores the round → 0 drops |
 | L28 | a panicking `reclaim` in the middle of a chain → every other object freed; the count restored; the report says `panicked == 1` with the payload | std | `free_all` without catch_unwind → leak (Miri) |
 | L28 | two panicking `reclaim`s, the second payload's `Drop` panics → the rest of the chain still freed; `panicked == 2` | std + Miri | later payload dropped outside catch_unwind → leak |
@@ -491,7 +452,7 @@ over is `next`. `in_used`: `Relaxed` on both sides — everything the next owner
 | L31 | a slow retirer (offload) is freed within period + poll, though its count is 0 | std | no tick, or a time round that gives back ≤ 0 → never freed |
 | L31 | two domains on one executor → both ticked; a dropped one removed | std | — |
 | L33 | same drops with `new` and `with_offload`; the dropping thread differs | std | — |
-| L33 | a round owned inside a round on the executor thread → queued, not sent | std | `dispatch` without `try_defer` → sent to its own channel |
+| L33 | offload: every round reaches the executor exactly once (a counting executor around `ThreadExecutor`); a round started inside a job on the executor thread waits in the channel and runs after it | std | — |
 | L33 | 11 rounds sent to a blocked executor → `backlog_warnings == 1` | std | — |
 | L33 | X's round frees an object that retires into Y, whose round panics → Y's `failed_rounds == 1` and `failed_reclaims == 1`, X's 0 | std | failures returned to the outer caller → charged to X (item 2) |
 | L34 | `cleanup()` called inside a round → panics with a clear message | std | no assert → deadlock (test times out) (item 4) |

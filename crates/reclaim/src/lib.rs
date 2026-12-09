@@ -9,7 +9,6 @@ mod sync;
 
 mod clock;
 mod executor;
-mod flatten;
 mod registry;
 #[cfg(test)]
 mod test_support;

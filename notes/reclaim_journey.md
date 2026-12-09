@@ -1321,3 +1321,54 @@ domain's `Inner`, so a round of domain Y queued in domain X's flatten loop charg
 job given to `run_or_defer` therefore never panics, and `run_or_defer`'s failure list is a
 `debug_assert!`-empty backstop. Naming: it collides with the flattener's private
 `run_caught`; `run_and_record` was proposed.
+
+## 44. The executor owns "after, not inside": a contract instead of a flattener (2026-12-09)
+
+**The question** — who decides what happens to a round that starts while another round is
+running on the same thread (a `reclaim` that retires)?
+
+**The first answer** — the domain did. `flatten.rs` kept a thread-local "in a round" flag
+and a queue; `dispatch` asked `try_defer` first (in a round → queue it here), then either
+sent the round to the executor or ran it inline through `run_or_defer`; `RoundJob::run`
+went through `run_or_defer` again. The reason for checking *before* sending: an executor
+asked to `execute` from inside its own job could block — a bounded queue, full, whose only
+consumer is the thread now waiting on it — a deadlock.
+
+**What killed it** — the learner, in two steps. First: "when you send the round to the
+executor, it try_defers again, so it seems duplicated… the interface is not good enough."
+Then the principle: "if we foresee cases that need flattening, it must be built-in
+functionality of the executor, described via the executor interface… We cannot say that
+someone may implement Executor but not follow our design and then implement weird things to
+cover that." The domain was defending against executors it had never told what to do.
+
+**Decided** — write the behavior into the `Executor` trait as a contract:
+1. `execute` never waits for other jobs (queue it, or run it now);
+2. a job started from inside a running job runs *after* it, never nested;
+3. each job runs at most once; dropped = abandoned;
+4. ticks held weakly; jobs never panic (the domain records everything inside).
+Two executors meet it. `ThreadExecutor` by construction: an unbounded channel never waits,
+and a job sent from inside a job lands at the back. `InlineExecutor` — the old flattener,
+moved: a thread-local RUNNING flag and queue, shared by every inline executor on that
+thread. `Domain::new` now uses an `InlineExecutor`, so a domain always has an executor and
+`dispatch` is just "backlog + `execute`". `tick` and `cleanup` go through `execute` too.
+`try_defer`, `run_or_defer` and `flatten.rs` disappear.
+
+**What remained in the domain** — one thread-local `IN_ROUND` flag, set inside
+`run_and_record`: `cleanup()` waits for every round to end, so calling it from inside a
+round would wait for itself, on *any* executor. That is a fact about rounds, not about an
+executor, so it stays with the domain.
+
+**What it cost** — the flattener's code and tests move into `executor.rs` and are rewritten
+against `execute`; B4 grows to about 2 h. On the executor thread a nested round now goes
+through the channel (one send) instead of a thread-local queue — noise next to a round — and
+counts as backlog while it waits, which is what backlog means (rounds waiting). Nesting
+across executors stays bounded: a `ThreadExecutor` job that starts an inline domain's round
+runs it at once (one level), and that round's own children queue behind it.
+
+**A constraint this puts on the future** — the bounded channel planned for
+`concurrent-utils` may not wait when full (point 1) and may not run the job nested (point
+2): from inside its own job it must queue past the bound.
+
+**The lesson for the design pass** — a component that depends on another's behavior must
+state that behavior in the other's interface. Code that guards against an implementation
+"that might not follow our design" is a sign the design was never written down.
