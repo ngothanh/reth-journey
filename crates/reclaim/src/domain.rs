@@ -218,7 +218,11 @@ impl<R: Reclaimer + 'static> Domain<R> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::test_support::{Boom, FreeAll, Node, NEVER};
+    use crate::test_support::{
+        max_chain_depth, Boom, ChainNode, FreeAll, Node, RetiresBoomInto, NEVER,
+    };
+    use crate::trigger::THRESHOLD_FLOOR;
+    use crate::RetireLink;
     use crate::{Leak, OffloadedRound};
     use Ordering::Relaxed;
 
@@ -489,5 +493,76 @@ mod tests {
             .take()
             .expect("no payload kept");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
+    }
+
+    /// Builds a chain of `len` nodes in `domain` and returns its head. Each node, when
+    /// freed, retires the next one into the same domain.
+    fn build_chain(len: usize, domain: &Domain<FreeAll>, drops: &Arc<AtomicUsize>) -> *mut ChainNode {
+        let mut next: *mut ChainNode = std::ptr::null_mut();
+        for _ in 0..len {
+            next = Box::into_raw(Box::new(ChainNode {
+                link: RetireLink::new(),
+                child: next,
+                drops: drops.clone(),
+                domain: domain.clone(),
+            }));
+        }
+        next
+    }
+
+    /// 20 chains of 500: every round frees one node of each chain, and those 20 nodes
+    /// retire their 20 children, which is the next count update (every 20th push) and,
+    /// with period 0, the next round. That round starts inside the current one, so it is
+    /// queued and runs after it: the stack never holds more than one `reclaim`.
+    ///
+    /// One chain would stall: one push per round never reaches the 20th.
+    ///
+    /// Negative control (run 2026-12-09): `dispatch` calling `run_and_record` directly,
+    /// without `run_or_defer`, fails with depth 500 instead of 1.
+    #[test]
+    fn a_long_chain_is_freed_one_round_deep() {
+        const CHAINS: usize = 20; // = BATCH: the 20 heads start the first round
+        const LEN: usize = 500;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
+
+        let heads: Vec<*mut ChainNode> =
+            (0..CHAINS).map(|_| build_chain(LEN, &domain, &drops)).collect();
+        for head in heads {
+            // SAFETY: a head is reachable from no root, retired once, and not used again.
+            unsafe { domain.retire(head) };
+        }
+
+        assert_eq!(drops.load(Relaxed), CHAINS * LEN, "the chain stalled");
+        assert_eq!(max_chain_depth(), 1, "rounds nested instead of queueing");
+    }
+
+    /// X's round frees objects that retire `Boom`s into Y. Y's round starts inside X's
+    /// round, so it is queued and run in X's flatten loop, on X's thread — and its 20
+    /// panics must still be charged to Y, not to X.
+    ///
+    /// Negative control (run 2026-12-09): `run_and_record` ignoring the report fails with
+    /// `y.failed_rounds() == 0`.
+    #[test]
+    fn a_failure_is_charged_to_the_domain_whose_round_it_was() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let x = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
+        let y = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
+
+        for _ in 0..20 {
+            let object = Box::into_raw(Box::new(RetiresBoomInto {
+                link: RetireLink::new(),
+                into: y.clone(),
+                drops: drops.clone(),
+            }));
+            // SAFETY: `object` is new, never shared, and retired once here.
+            unsafe { x.retire(object) };
+        }
+
+        assert_eq!(drops.load(Relaxed), 40, "20 objects in X, then 20 Booms in Y");
+        assert_eq!(y.failed_rounds(), 1);
+        assert_eq!(y.failed_reclaims(), 20);
+        assert_eq!(x.failed_rounds(), 0, "Y's failures were charged to X");
+        assert_eq!(x.failed_reclaims(), 0, "Y's failures were charged to X");
     }
 }

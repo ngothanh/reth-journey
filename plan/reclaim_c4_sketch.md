@@ -15,6 +15,7 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-09 | B3/B4 split: `try_defer` moves to B4 — in inline mode `run_or_defer` already queues a round started inside a round, so `try_defer` only changes the offload path (no send to the executor / its own channel from inside a round). B3 = `ChainNode` + nesting tests. Chain test = 20 chains × 500: a single chain stalls (one push per round, count updates every 20th push). Depth measured by a thread-local counter in `reclaim` | build order, B3, B4 | learner |
 | 2026-12-05 | **Design pass against the code (B1–B7)**, before B2. Learner's choices: (1) `Tick::tick(self: Arc<Self>)` — `run_or_defer` needs a `'static` job owning an `Arc<Inner>`, which `&self` can't give (rejected: `Inner` holding a `Weak` to itself); (2) `too_large` counts crossings (≤ 100,000 → > 100,000), stays inside `Trigger`, tested there (rejected: a `Reclaimer` getter; a printed warning). Forced by the code: (3) the `cleanup` loom model runs on `FreeAll` + `Trigger`; (4) the B2 `impl` holding `retire`/`dispatch` needs `R: Reclaimer + Send + Sync + 'static`; (5) `RoundReport.panic` → `panicked`; (6) the B3 chain test uses `FreeAll` period 0. No open questions remain for C4 | §4, §7, §9, tests | learner |
 | 2026-12-05 | §7 B1, as built: `new` goes through the same private `with(scheme, executor)` helper as the offload constructors, so all constructors need `R: Reclaimer + Send + Sync + 'static`; the root tests use `Leak` instead of a non-scheme | §7 | learner |
 | 2026-12-04 | §6: `FreeAll::new(threshold, period)` (the period lets a test make the deadline always past); piles are A5's `Arc<ThreadPiles>`; `free_every_pile` sums `free_all` over every pile, orphan included. Note: `Trigger` clamps any threshold below `THRESHOLD_FLOOR` (1000) up to it, so B3's "threshold 1" chain test needs another way to round (e.g. `take_round_now`) | §6 | learner ("you implement it") |
@@ -53,9 +54,9 @@ change is one line here, newest first.
 | # | Work | Done when | Est |
 |---|---|---|---:|
 | B1 ✅ | `Inner` fields (`Arc<dyn Executor>`), `new` / `with_offload` / `with_executor`, tick registration | builds; `with_executor` shares one thread | 0.75 h |
-| B2 | inline `dispatch`, `run_caught`, `record_failure` | 1,000 retires → 1,000 drops; a panic charged to its own domain | 1 h |
-| B3 | nested rounds (`try_defer`) | 10,000-long `ChainNode` chain, one round deep | 0.75 h |
-| B4 | offload `dispatch`, `RoundJob` | same drops on another thread; no self-send; `backlog_warnings`; abandoned round restores the count | 1.5 h |
+| B2 ✅ | inline `dispatch`, `run_caught`, `record_failure` | 1,000 retires → 1,000 drops; a panic charged to its own domain | 1 h |
+| B3 ✅ | nested rounds: `ChainNode` + a type that retires a `Boom` into another domain (no `dispatch` change: `run_or_defer` already queues a round started inside a round) | 20 chains × 500 (a multiple of BATCH; period 0) → all 10,000 freed, max `reclaim` depth 1; X's round starts Y's, Y's panics → charged to Y | 0.75 h |
+| B4 | `try_defer` + offload `dispatch`, `RoundJob` | same drops on another thread; no self-send; `backlog_warnings`; abandoned round restores the count | 1.5 h |
 | B5 | `impl Tick for Inner` | slow retirer freed within period + poll; two domains share one executor | 1 h |
 | B6 | `cleanup()` | loom `owned_rounds` Release/Acquire; stored panic re-raised; inside a round → panics | 2 h |
 | B7 | teardown, `global()`, too-large warning, journal | Miri no leaks; same `global()` twice | 2 h |

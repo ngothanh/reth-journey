@@ -1,7 +1,8 @@
 //! Objects shared by the unit tests and the loom models.
 
 use crate::sync::{AtomicUsize, Ordering};
-use crate::{Retirable, RetireLink};
+use crate::{Domain, Retirable, RetireLink};
+use std::cell;
 
 #[cfg(loom)]
 pub(crate) use loom::sync::Arc;
@@ -10,6 +11,13 @@ pub(crate) use std::sync::Arc;
 use std::sync::Mutex;
 
 pub(crate) const NEVER: u64 = 3_600 * 1_000_000_000;
+
+pub(crate) struct ChainNode {
+    pub(crate) link: RetireLink,
+    pub(crate) child: *mut ChainNode,
+    pub(crate) drops: Arc<AtomicUsize>,
+    pub(crate) domain: Domain<FreeAll>,
+}
 
 /// Plays the role of a segment. `drops` counts how many times a node was
 /// really dropped, so a test can see whether `reclaim` freed it.
@@ -98,6 +106,32 @@ unsafe impl Retirable for Boom {
     }
 }
 
+/// An object whose `reclaim` frees itself, then retires a new `Boom` into another domain:
+/// a round of one domain that starts work for a second one.
+pub(crate) struct RetiresBoomInto {
+    pub(crate) link: RetireLink,
+    pub(crate) into: Domain<FreeAll>,
+    pub(crate) drops: Arc<AtomicUsize>,
+}
+
+unsafe impl Retirable for RetiresBoomInto {
+    fn retire_link(&self) -> &RetireLink {
+        &self.link
+    }
+
+    unsafe fn reclaim(ptr: *mut Self) {
+        // SAFETY: `ptr` came from `Box::into_raw` when the object was built, and `reclaim`
+        // frees it once.
+        let object = unsafe { Box::from_raw(ptr) };
+        let RetiresBoomInto { into, drops, .. } = *object; // its memory is freed here
+        drops.fetch_add(1, Ordering::Relaxed);
+
+        let boom = Box::into_raw(Boom::boxed(&drops));
+        // SAFETY: `boom` is new, never shared, and retired once here.
+        unsafe { into.retire(boom) };
+    }
+}
+
 impl Boom {
     pub(crate) fn boxed(drops: &Arc<AtomicUsize>) -> Box<Boom> {
         Box::new(Boom {
@@ -107,12 +141,75 @@ impl Boom {
     }
 }
 
+// SAFETY:
+// A ChainNode owns its child. Only this node holds the child's address, and nothing else reads it.
+// Sending the node to another thread sends the rest of its chain along with it, still with one owner.
+// The child is touched only in reclaim, which runs exactly once, on whichever thread runs the round, and immediately hands the child to retire.
+unsafe impl Send for ChainNode {}
+
+unsafe impl Retirable for ChainNode {
+    fn retire_link(&self) -> &RetireLink {
+        &self.link
+    }
+
+    unsafe fn reclaim(ptr: *mut Self) {
+        let depth = CHAIN_DEPTH.with(|d| {
+            let now = d.current.get() + 1;
+            d.current.set(now);
+            d.max.set(d.max.get().max(now));
+            now
+        });
+
+        // SAFETY: `ptr` came from `Box::into_raw` when the node was built, and `reclaim`
+        // frees it once.
+        let node = unsafe { Box::from_raw(ptr) };
+        // Move the fields we still need out of the node; its memory is freed here.
+        let ChainNode {
+            child,
+            domain,
+            drops,
+            ..
+        } = *node;
+        drops.fetch_add(1, Ordering::Relaxed);
+
+        if !child.is_null() {
+            // SAFETY: only this node held `child`'s address, so no root and no reader can
+            // reach it; it is retired once, here, and not used after.
+            unsafe { domain.retire(child) };
+        }
+
+        CHAIN_DEPTH.with(|d| d.current.set(depth - 1));
+    }
+}
+
+/// How many `ChainNode::reclaim` calls are on this thread's stack right now, and the most
+/// there ever were. With the flattener, a reclaim that retires a child returns before the
+/// child's round runs, so `max` stays 1 however long the chain.
+pub(crate) struct ChainDepth {
+    current: cell::Cell<usize>,
+    max: cell::Cell<usize>,
+}
+
+thread_local! {
+    static CHAIN_DEPTH: ChainDepth = const {
+        ChainDepth {
+            current: std::cell::Cell::new(0),
+            max: std::cell::Cell::new(0),
+        }
+    };
+}
+
+/// The deepest `ChainNode::reclaim` nesting seen on this thread.
+pub(crate) fn max_chain_depth() -> usize {
+    CHAIN_DEPTH.with(|d| d.max.get())
+}
+
 /// The test scheme: frees every retired object at every round.
 ///
 /// Correct ONLY because the tests that use it never hold a guard while a round runs: its
 /// guard is `Leak`'s, which protects nothing. Never use it outside tests.
 pub(crate) struct FreeAll {
-    piles: Arc<crate::thread_piles::ThreadPiles>,
+    piles: std::sync::Arc<crate::thread_piles::ThreadPiles>,
     trigger: crate::trigger::Trigger,
     /// Below `THRESHOLD_FLOOR` (1000) the trigger uses the floor instead.
     threshold: isize,
