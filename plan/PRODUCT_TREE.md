@@ -1032,3 +1032,283 @@ merged PRs in the first.
 **Weekly split after Gate A.** Main line 12 h, Turso 6 h, Multigres 2 h (M0 first); the calendar above
 assumes Turso stays at 6 h until Gate C. After Gate C, Turso drops to maintenance (~2 h) and the main
 line takes the hours back. Until Gate A: 14 / 6 / 0.
+
+---
+
+## 14. Turso component map (added 2026-12-10)
+
+**What this is.** Every core component of `tursodatabase/turso`, mapped to the crate and rung in this
+tree that covers the same ground, with the merged PRs worth replaying and the techniques this plan did
+not yet name. Nothing in §1–§13 is removed. Techniques are added to existing rungs; components with no
+home are listed as open decisions, not silently adopted.
+
+**What it is built from.** The full git history at commit `c868177` (2026-12-10): 5,720 merged PRs
+recovered from merge commits, with the files each one changed. Each merge commit carries the PR's
+description, so the design rationale is readable offline:
+
+```console
+git log --merges --grep='Closes #968' -1      # the PR description for #968
+git log --merges --first-parent -- core/storage/btree.rs   # every PR that touched the B-tree
+```
+
+Review comments and issue threads are not in git and were not read. Landmark PRs below were chosen by
+title and by how much of the component they touched, not by reading every diff.
+
+### Component → home in this tree
+
+| Turso component | Size (Rust LOC) | Merged PRs | Since | Home in this tree | Status |
+|---|---:|---:|---|---|---|
+| B-tree (`core/storage/btree.rs`) | 16.7k | 443 | 2024-08 | P1 `storage-engine` btree, v1 | covered; techniques added below |
+| Pager, page cache, buffer pool | 12.0k | 430 | 2024-08 | P1 `storage-engine` pager + Layer-1 `bufpool` | covered; techniques added |
+| WAL and checksums | 10.9k | 265 | 2024-08 | P1 `storage-engine` wal + recovery, v1; reused by P4 v1 | covered; techniques added |
+| On-disk format (`sqlite3_ondisk.rs`) | 2.8k | 232 | 2024-08 | P1 `storage-engine` page format | **not named before**; added |
+| Vacuum and auto-vacuum | 3.1k | 53 | 2026-02 | P1 `storage-engine`, v2 pruning | **gap**; added |
+| MVCC (`core/mvcc/`) | 34.5k | 527 | 2025-02 | P1 `storage-engine` txn, v1.5 | covered in name; techniques added |
+| I/O backends (`core/io/`) | 9.3k | 197 | 2024-08 | `runtime-thread-per-core` io_uring executor, `blockio-direct` | covered; one pattern added |
+| Multi-process WAL | 4.8k | 12 | 2026-04 | none | open decision |
+| Encryption at rest | 2.1k | 30 | 2025-08 | none | open decision |
+| Sorter, hash table, rowset | 8.5k | 119 | 2024-08 | `query-columnar` (§11) | techniques added |
+| Optimizer | 22.5k | 382 | 2024-08 | `query-columnar` / `kv-range` (§11) | **gap**; open decision |
+| Bytecode VM (`core/vdbe/`) | 47k | 1,292 | 2024-08 | none; sibling of P2's interpreter loop | read only |
+| Translation (SQL → bytecode) | 98k | 1,646 | 2024-08 | none | read only |
+| SQL parser | 16.9k | 243 | 2024-11 | none | read only |
+| Simulator | 17.9k | 242 | 2024-08 | Layer-1 `sim` | covered; techniques added |
+| Whopper (concurrent simulator) | 15.3k | 100 | 2025-09 | `sim` → P5 VOPR | covered; techniques added |
+| Differential oracle and fuzzers | 40k | 240 | 2025-02 | §5 differential tests against `alloy-*` | covered; techniques added |
+| TLA+ specifications | small | 2 | 2026-03 | P5 `model-check` | covered |
+| Sync and CDC | 31.6k | 159 | 2025-07 | `log-distributed`, `replication-chain` (loosely) | read only |
+| Incremental views (DBSP) | 11.4k | 198 | 2025-08 | none | read only |
+| Index methods, full-text, vector | 12.6k | 113 | 2025-02 | `vector-index` (standalone, §11) | read only |
+| JSON, extensions | 13.5k | 268 | 2024-08 | none | skip |
+| Postgres frontend | 146k | 444 | 2026-07 | none | read only; matters for the Turso application |
+
+Activity by half-year shows where the engine is still moving: MVCC went 9 → 134 → 189 → 195 merged PRs
+from 2025H1 to 2026H2; the B-tree peaked in 2025H2 (167) and is now maintenance (86); the optimizer is
+still accelerating (55 → 105 → 149).
+
+### Replay lists — the PRs to read, in order
+
+Read each list right before the rung it feeds. For each PR: read the description, then the diff, then
+write the same mechanism in your own crate without looking.
+
+**B-tree → P1 v1**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #322 | 2024-09 | Overflow pages |
+| #968 | 2025-02 | The SQLite balancing algorithm |
+| #1147 | 2025-03 | Balancing after delete |
+| #1176 | 2025-03 | Immutable record |
+| #1476 | 2025-05 | Offset-based payload access across overflow pages |
+| #2108, #2163, #2243 | 2025-07 | Interior-cell replacement at depth ≥ 3; parent overflow during balance — the bugs a first implementation has |
+| #2411 | 2025-08 | Fast `defragment_page` |
+| #2468, #2466, #2638 | 2025-08 | Write / delete / balance state machines cleaned up |
+| #2510, #2509 | 2025-08 | `find_free_cell` and `free_cell_range` rewritten |
+| #3041 | 2025-09 | `balance_quick` |
+| #13013 | 2026-12 | Runtime-checked specs for B-tree, WAL and MVCC |
+
+**Pager, cache, buffer pool → P1 v1 and `bufpool`**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #1966 | 2025-07 | Asynchronous header access |
+| #2420, #2419 | 2025-08 | Arena-backed buffer pool with a page bitmap, for fixed io_uring buffers and coalescing |
+| #3792 | 2025-10 | Statement-level rollback through anonymous savepoints |
+| #4211, #4341 | 2025-12 | Cache spilling |
+| #5206 | 2026-02 | Named savepoints |
+| #6626, #6671 | 2026-04 | Savepoint rollback under deterministic simulation; cache invalidation bug |
+
+**WAL → P1 v1**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #1184 | 2025-03 | WAL frame checksums |
+| #1765 | 2025-06 | `wal_checkpoint` modes |
+| #2521 | 2025-08 | Full checkpoint mode |
+| #4436 | 2026-03 | TLA+ specification of WAL-mode transactions |
+| #6049, #6236, #6538 | 2026-03 | Multi-process access: preparation, first version, Windows port |
+| #8944 | 2026-09 | Group commit on by default (MVCC) |
+
+**MVCC → P1 v1.5**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #896 | 2025-02 | MVCC imported into the tree |
+| #2429, #2446, #2642, #2672 | 2025-08 | Seek, exists, schema change, first working path |
+| #3244, #3263 | 2025-09 | Blocking checkpoint |
+| #4002 | 2025-11 | Row id as integer or record |
+| #4067 | 2025-12 | Logical-log recovery and checkpointing for indexes |
+| #4524 | 2026-01 | Savepoints in MVCC |
+| #5109 | 2026-02 | Crash-recovery semantics defined; logical log rewritten |
+| #5328 | 2026-02 | Hekaton commit-dependency tracking |
+| #7583 | 2026-07 | Passive checkpoint |
+| #7482, #7512, #7517 | 2026-06 | Allocator-generic store, fallible inserts, out-of-memory fault injector |
+
+**I/O → `runtime-thread-per-core`, `blockio-direct`**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #301, #307 | 2024-08 | Randomness and time behind the I/O trait, for deterministic simulation |
+| #557, #922 | 2024-12 | io_uring: SQPOLL, static array for pending operations |
+| #2348 | 2025-08 | State machines ahead of the completions refactor |
+| #3560, #3703 | 2025-10 | Completion groups replace ad-hoc yielding |
+| #4764 | 2026-01 | `fullfsync` on macOS |
+
+**Deterministic simulation → `sim`**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #623 | 2025-01 | Counterexample minimisation |
+| #793, #973 | 2025-02 | Properties, including NoREC |
+| #1276 | 2025-04 | Bug database |
+| #1263 | 2025-04 | Deterministic clock |
+| #1770, #1943 | 2025-06 | I/O latency injection |
+| #2985 | 2025-09 | Whopper: deterministic simulation with concurrency |
+| #5605 | 2026-02 | Elle checker, rw-register model, chaotic workloads |
+| #5992 | 2026-03 | Yield injection at safe resumable boundaries |
+| #7165 | 2026-06 | Recovery-heavy profile |
+| #8513 | 2026-09 | Power loss |
+| #11506 | 2026-11 | Swarm testing in CI |
+
+**Query execution → `query-columnar`**
+
+| PR | Date | What it introduces |
+|---|---|---|
+| #2128 | 2025-07 | External sorting |
+| #3938 | 2025-11 | Rowset |
+| #4072, #4063 | 2025-12 | Bloom filter; hash joins |
+| #5981 | 2026-03 | Grace hash join for disk spilling |
+| #1462 | 2025-05 | Optimizer restructured for join reordering |
+| #4141, #4175 | 2025-12 | `ANALYZE`; greedy join ordering above 12 tables |
+| #4958 | 2026-02 | Multi-index scan |
+
+### Techniques added to the index (§6 rule: every technique has a home)
+
+| Technique | Lives in | Turso reference |
+|---|---|---|
+| Slotted page: header, cell-pointer array, cell content growing backwards | `storage-engine` page format, P1 v1 | `sqlite3_ondisk.rs` |
+| Varint and self-describing record format | `storage-engine` page format, P1 v1 | `read_varint`, #1176 |
+| Overflow pages for large payloads | `storage-engine` btree, P1 v1 | #322, #1476 |
+| Three-sibling balance, `balance_quick`, balance after delete | `storage-engine` btree, P1 v1 | #968, #3041, #1147 |
+| Freelist, in-page free blocks, defragmentation | `storage-engine` pager + btree, P1 v1 | #2411, #2510 |
+| WAL frame checksums and salts; commit marked on the last frame | `storage-engine` wal, P1 v1 | #1184 |
+| Reader snapshots by read mark; frame lookup before the main file | `storage-engine` wal, P1 v1 | `wal.rs` |
+| Checkpoint modes: passive, full, restart, truncate | `storage-engine` recovery, P1 v1 | #1765, #2521 |
+| Savepoints: statement-level and named, with a sub-journal | `storage-engine` txn, P1 v1.5 | #3792, #5206 |
+| Cache spilling of dirty pages before commit | `bufpool`, P1 v1 | #4211 |
+| Arena buffer pool with bitmap, for registered io_uring buffers | `bufpool` + `blockio-direct` | #2419 |
+| Non-blocking storage: re-entrant state machines returning `Done` or `IO` | `storage-engine` + `runtime-thread-per-core` | `IOResult`, #3560 |
+| Hekaton-style MVCC: version chains, commit dependencies, logical log, blocking and passive checkpoint | `storage-engine` txn, P1 v1.5 | #5328, #5109, #7583 |
+| Vacuum and auto-vacuum with pointer-map pages | `storage-engine`, P1 v2 pruning | `vacuum.rs` |
+| Counterexample minimisation; bug database | `sim` | #623, #1276 |
+| Oracles: differential, NoREC, double-check | `sim` + §5 differential tests | #973 |
+| Fault classes: I/O latency, power loss, out-of-memory by allocation site, yield injection | `sim` (and `akechi` hooks, §12) | #1943, #8513, #7517, #5992 |
+| Swarm testing; Elle history checking | `sim` → P5 VOPR | #11506, #5605 |
+| Runtime-checked specifications inside the engine | `storage-engine`, P5 | #13013 |
+| External merge sort; hash join with Grace spilling; rowset | `query-columnar` | #2128, #5981, #3938 |
+
+Cost: these ride rungs that already exist, mostly P1 v1–v1.5 and `sim`. No hours are added to §8 here;
+when the P1 v1 ladder is written, each row above becomes a step or an explicit "not ported" entry, the
+way `plan/reclaim_ladder.md` treats the SMR inventory.
+
+### Open decisions
+
+1. **A SQL layer.** The parser, translation, bytecode VM and optimizer are 60% of Turso's engine code
+   and have no home here. Default: read only, as far as Turso contributions need. A home would be a
+   new product root or a large extension of `kv-range`; decide when P1 v1 lands, not now.
+2. **Multi-process WAL.** No product in this tree shares one file between processes. Default: read
+   only; it is where Turso's open data-loss bugs cluster, so it matters for contributions.
+3. **Encryption at rest.** Closest consumer is P7. Default: defer to §12.
+4. **Incremental views (DBSP).** No home. Default: skip.
+
+### Amendments to §13 from the contribution analysis (2026-12-10)
+
+Source: the "Turso contribution landscape" report of the same date, built from all 8,592 PRs and all
+1,767 open issues.
+
+- **Main lane is storage and I/O correctness**, not bytecode-VM performance. Outside PRs merge at 47%
+  in storage; an automated pipeline lands CPU optimizations daily.
+- **T1 weights the `INSERT`, commit, WAL and checkpoint path** above the `SELECT` path.
+- **T2 is not good-first-issue hunting.** First-PR candidates are small storage or I/O behaviours with
+  a SQLite reference (#12713, #12738, #12951) or a missing method on the Rust binding's `Connection`.
+- **Gate A needs six to eight opened PRs, not three.** First PRs from new contributors merge 22% of
+  the time; after one merge the rate is 67%.
+- **T4 theme:** durability of a new database (#12940, #12939, #12651), or auto-vacuum (#12930, #12823,
+  #12952).
+- **T5 candidates:** WAL replay with checksums (#2533), out-of-disk simulation (#2662), page-modification
+  safety property (#4240).
+
+---
+
+## 15. Multigres component map (added 2026-12-10)
+
+**What this is.** The same treatment as §14, for `multigres/multigres` (Go, Apache 2.0): which parts
+map to this tree, what to read in what order, what the Rust port covers, and how the Multigres ladder
+in §13 changes. Built from the full git history (1,461 commits, 1,688 PRs) and all 41 open issues as
+of 2026-12-10. Detail and numbers: the "Multigres contribution landscape" report of the same date.
+
+### Component → home in this tree
+
+| Multigres component | Source / test lines | Home in this tree | Status |
+|---|---:|---|---|
+| `go/common/consensus` — proposals, revocation, durability policies, WAL comparison | 2.9k / 7.4k | `consensus-vsr`, `consensus-bft` (P5); `governance` (P7) | **port** |
+| `go/services/multiorch/consensus` — rule-change coordinator, leader fitness | ~1.4k | `consensus-vsr` view change / reconfiguration | **port** |
+| `go/services/multiorch/recovery` — analyzers and actions loop | ~6k | P5 cluster assembly; `watcher` (P7) | read; borrow the pattern |
+| `go/common/topoclient` — cluster metadata in etcd | 11.3k / 10.6k | none (P5 keeps membership in its own log) | read only |
+| `multipooler` — per-Postgres agent | 60.2k / 76.5k | none | read as far as a bug needs |
+| `multigateway`, wire protocol, SQL parser | 174k / 80k | none | skip |
+| End-to-end tests | 25.9k / 66.1k | `sim` (as the thing `sim` replaces) | read for scenarios |
+
+### Reading order (replaces the content of M1–M3 in §13)
+
+1. `docs/ha/consensus-overview.md` — rules, cohorts, rogue cohorts, the preservation invariant
+2. `docs/ha/state-model.md` — rule numbers and ordering, the revocation promise, positions
+3. `docs/ha/rule-change.md` — recruit, promote, set primary, the durability checkpoint
+4. `docs/ha/recovery.md`, `docs/ha/propagation.md`, then `docs/ha/decision-log/` (four entries)
+5. `go/common/consensus/`: `durability.go` → `policy_at_least_n.go`, `policy_multi_cell.go` →
+   `compare.go` → `revocation.go` → `outgoing_rule.go` → `proposals.go`, each with its `_test.go`
+6. `go/services/multiorch/consensus/`: `rule_change.go` → `coordinator.go` → `leader_fitness.go`
+7. Recent history, newest design first: #1659 (rank by WAL held), #1658 (freeze a stuck proposal's
+   cohort), #1595 (refuse a revocation that weakens a stored promise), #1577 (recruit the incoming
+   cohort while revoking), #1455 (detect a stuck leader by quorum-commit watermark), #813 (merge
+   quorum rule into durability policy), #780 (the consensus messages)
+
+Sugu Sougoumarane's "Consensus algorithms at scale" series stays as background before step 1.
+
+### Port scope (M4)
+
+Port steps 5 and 6 only: about 4.3k lines of Go. At this plan's 25–30 h/KLOC that is 110–130 h, so
+M4's 100 h stands as a floor. The Go tests (7.4k lines for the package) are the acceptance suite: port
+the table-driven cases first, then run both implementations on generated inputs and diff the outputs.
+Every difference is your bug, a spec ambiguity, or their bug — the §7 sourcing rule, applied to
+Multigres.
+
+### Techniques added to the index (§6 rule)
+
+| Technique | Lives in | Multigres reference |
+|---|---|---|
+| Rule = cohort + quorum policy; a rule change is a transaction in the log | `consensus-vsr` reconfiguration; `governance` (P7) | `docs/ha/state-model.md` |
+| Revocation promise; safety stated as "no rogue cohort survives a rule change" | `consensus-vsr` view change; `consensus-bft` | `revocation.go`, `docs/ha/rule-change.md` |
+| Failover and membership change as one operation | `consensus-vsr` | `rule_change.go` |
+| Pluggable durability policies (at least N; multi-cell) | P5 cluster configuration | `policy_*.go` |
+| Total order over diverged logs: term, then position | `consensus-vsr` log selection | `compare.go` |
+| Externally certified revocation for bootstrap and operator override | P5 bootstrap; `governance` (P7) | `rule_change_certified.go` |
+| Stuck-leader detection by quorum-commit watermark | P5 liveness | #1455 |
+| Consensus as a pure package with no I/O | structure of `consensus-*`; `sim`; `model-check` | `go/common/consensus` |
+| Recovery as analyzers → idempotent actions | P5 cluster assembly; `watcher` (P7) | `multiorch/recovery` |
+| Decision log: one dated file per design decision | `notes/` | `docs/ha/decision-log` |
+
+No hours are added to §8. These ride P5 v1 (VSR + VOPR) and P7; the port itself is §13's M4.
+
+### Amendments to §13's Multigres ladder
+
+- **Multigres is a learning source first, a contribution target second.** 26 of 1,225 merged PRs came
+  from outside the team, and no outside contributor has a second merged PR. Of 32 outside PRs opened
+  since June 2026, 20 are still waiting. No gate in this plan depends on a merged Multigres PR.
+- **M5 is reports before fixes.** Reproduce an open failover issue with a failing end-to-end test and
+  post it; ask before writing a fix. Candidates: #1728 (logins rejected when the primary crashes),
+  #567 and #532 (filed by the project head), #1734 (detection path outlasts the gateway buffer).
+- **PR mechanics:** conventional-commit title, DCO sign-off (`git commit -s`), 100% coverage of the
+  change, an integration test, and an RFC issue first for anything beyond a minor fix.
+- **Avoid** gateway compatibility and parser fixes; several outside PRs already wait on the same issues.
+- **M0 (reading Go) is unchanged**, and still starts after Turso Gate A.

@@ -1,5 +1,4 @@
-use crate::executor::Executor;
-use crate::flatten::{run_or_defer, try_defer};
+use crate::executor::{Executor, InlineExecutor, OffloadedJob, OffloadedRound};
 use crate::root::RootRegistry;
 use crate::sync::AtomicPtr;
 use crate::trigger::Round;
@@ -17,7 +16,7 @@ pub struct Domain<R> {
 struct Inner<R> {
     scheme: R,
     roots: RootRegistry,
-    executor: Option<Arc<dyn Executor>>,
+    executor: Arc<dyn Executor>,
     backlog: AtomicUsize,
     backlog_warnings: AtomicUsize,
     failed_rounds: AtomicUsize,
@@ -35,7 +34,7 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// domain is dropped. If you need a deadline that holds even when retires stop, use
     /// [`Domain::with_offload`].
     pub fn new(scheme: R) -> Self {
-        Self::with(scheme, None)
+        Self::with(scheme, Arc::new(InlineExecutor))
     }
 
     /// A domain with its own background thread: rounds are sent to that thread, so a
@@ -45,7 +44,7 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// within the period plus one poll (3 s by default) even when retires stop. The thread
     /// stops when the domain is dropped.
     pub fn with_offload(scheme: R) -> Self {
-        Self::with(scheme, Some(ThreadExecutor::spawn(Duration::from_secs(1))))
+        Self::with(scheme, ThreadExecutor::spawn(Duration::from_secs(1)))
     }
 
     /// Like [`Domain::with_offload`], but on an executor shared with other domains: one
@@ -54,10 +53,10 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// The deadline is the period plus the executor's poll. The executor holds only a weak
     /// reference to each domain: it never keeps a domain alive.
     pub fn with_executor(scheme: R, executor: Arc<dyn Executor>) -> Self {
-        Self::with(scheme, Some(executor))
+        Self::with(scheme, executor)
     }
 
-    fn with(scheme: R, executor: Option<Arc<dyn Executor>>) -> Self {
+    fn with(scheme: R, executor: Arc<dyn Executor>) -> Self {
         let inner = Arc::new(Inner {
             scheme,
             roots: RootRegistry::new(),
@@ -69,10 +68,10 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
             first_failure: Mutex::new(None),
         });
 
-        if let Some(ex) = &inner.executor {
-            let tick: Weak<Inner<R>> = Arc::downgrade(&inner);
-            ex.add_tick(tick);
-        }
+        // After `Arc::new` returns, so the Weak can already upgrade when the first tick
+        // arrives. An InlineExecutor ignores it.
+        let tick: Weak<Inner<R>> = Arc::downgrade(&inner);
+        inner.executor.add_tick(tick);
 
         Domain { inner }
     }
@@ -125,10 +124,47 @@ impl<R> Domain<R> {
 impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
     fn tick(self: Arc<Self>) {
         if let Some(round) = self.scheme.tick() {
-            let failures = run_or_defer(Box::new(move || self.run_and_record(round)));
-            // `run_and_record` never panics, so nothing can fail here; non-empty is a bug.
-            debug_assert!(failures.is_empty());
+            self.submit(round);
         }
+    }
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
+    /// Hands `round` to this domain's executor. The executor's contract covers the rest:
+    /// it never blocks, and a round started inside a running round runs after it.
+    fn submit(self: &Arc<Self>, round: Round) {
+        if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > 10 {
+            self.backlog_warnings.fetch_add(1, Ordering::Relaxed);
+        }
+        self.executor.execute(OffloadedRound::new(RoundJob {
+            weak: Arc::downgrade(self),
+            round,
+        }));
+    }
+}
+
+/// One round of one domain, handed to an executor. Holds the domain weakly: a queued job
+/// never keeps a domain alive.
+struct RoundJob<R> {
+    weak: Weak<Inner<R>>,
+    round: Round,
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> OffloadedJob for RoundJob<R> {
+    fn run(self: Box<Self>) {
+        let Some(inner) = self.weak.upgrade() else {
+            return; // the domain is gone: its scheme freed everything when it dropped
+        };
+        inner.backlog.fetch_sub(1, Ordering::Relaxed); // backlog = waiting, not started
+        inner.run_and_record(self.round);
+    }
+
+    fn abandon(self: Box<Self>) {
+        let Some(inner) = self.weak.upgrade() else {
+            return;
+        };
+        inner.backlog.fetch_sub(1, Ordering::Relaxed);
+        inner.scheme.abandon_round(self.round);
     }
 }
 
@@ -175,7 +211,7 @@ impl<R> Clone for Domain<R> {
     }
 }
 
-impl<R: Reclaimer + 'static> Domain<R> {
+impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// Gives a reader a guard from this domain's scheme.
     ///
     /// A reader takes one before it reads, and protects through a root with it.
@@ -209,7 +245,7 @@ impl<R: Reclaimer + 'static> Domain<R> {
     }
 
     fn dispatch(&self, round: Round) {
-        todo!()
+        self.inner.submit(round);
     }
 }
 
@@ -220,7 +256,7 @@ mod tests {
         max_chain_depth, Boom, ChainNode, FreeAll, Node, RetiresBoomInto, NEVER,
     };
     use crate::trigger::THRESHOLD_FLOOR;
-    use crate::RetireLink;
+    use crate::{InlineExecutor, RetireLink};
     use crate::{Leak, OffloadedRound};
     use Ordering::Relaxed;
 
@@ -540,8 +576,9 @@ mod tests {
     ///
     /// One chain would stall: one push per round never reaches the 20th.
     ///
-    /// Negative control (run 2026-12-09): `dispatch` calling `run_and_record` directly,
-    /// without `run_or_defer`, fails with depth 500 instead of 1.
+    /// Negative control (run 2026-12-09, executor contract): `InlineExecutor::execute`
+    /// running a job at once instead of queueing it while one runs fails with depth 500
+    /// instead of 1.
     #[test]
     fn a_long_chain_is_freed_one_round_deep() {
         const CHAINS: usize = 20; // = BATCH: the 20 heads start the first round
