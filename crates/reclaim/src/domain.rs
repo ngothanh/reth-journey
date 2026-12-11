@@ -7,7 +7,6 @@ use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 pub struct Domain<R> {
     inner: Arc<Inner<R>>,
@@ -260,6 +259,7 @@ mod tests {
     use crate::ReclaimConfig;
     use crate::RetireLink;
     use crate::{Job, Leak};
+    use std::time::Duration;
     use Ordering::Relaxed;
 
     struct NotClone; // a scheme-like type that cannot be cloned
