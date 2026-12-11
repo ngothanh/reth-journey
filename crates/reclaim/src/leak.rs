@@ -35,6 +35,10 @@ unsafe impl Reclaimer for Leak {
         None
     }
 
+    fn config(&self) -> &crate::ReclaimConfig {
+        &crate::ReclaimConfig::DEFAULT // Leak starts no round: no setting changes anything
+    }
+
     fn tick(&self) -> Option<Round> {
         None
     }

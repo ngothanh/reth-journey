@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub trait Executor: Send + Sync + 'static {
-    fn execute(&self, round: OffloadedRound);
+    fn execute(&self, job: Job);
 
     fn add_tick(&self, tick: Weak<dyn Tick>);
 }
@@ -13,47 +13,47 @@ pub trait Tick: Send + Sync {
     fn tick(self: Arc<Self>);
 }
 
-pub(crate) trait OffloadedJob: Send {
+pub(crate) trait JobBody: Send {
     fn run(self: Box<Self>);
 
     fn abandon(self: Box<Self>);
 }
 
-pub struct OffloadedRound {
-    job: Option<Box<dyn OffloadedJob>>,
+pub struct Job {
+    body: Option<Box<dyn JobBody>>,
 }
 
-impl OffloadedRound {
-    pub(crate) fn new(job: impl OffloadedJob + 'static) -> Self {
-        OffloadedRound {
-            job: Some(Box::new(job)),
+impl Job {
+    pub(crate) fn new(body: impl JobBody + 'static) -> Self {
+        Job {
+            body: Some(Box::new(body)),
         }
     }
 
     pub fn run(mut self) {
-        if let Some(job) = self.job.take() {
-            job.run()
+        if let Some(body) = self.body.take() {
+            body.run()
         }
     }
 }
 
-impl Drop for OffloadedRound {
+impl Drop for Job {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            job.abandon()
+        if let Some(body) = self.body.take() {
+            body.abandon()
         }
     }
 }
 
 pub struct ThreadExecutor {
-    tx: Option<mpsc::Sender<OffloadedRound>>,
+    tx: Option<mpsc::Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>>,
 }
 
 impl ThreadExecutor {
     pub fn spawn(poll: Duration) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel::<OffloadedRound>();
+        let (tx, rx) = mpsc::channel::<Job>();
         let ticks: Arc<Mutex<Vec<Weak<dyn Tick>>>> = Arc::new(Mutex::new(Vec::new()));
 
         let thread = {
@@ -94,9 +94,9 @@ impl ThreadExecutor {
 }
 
 impl Executor for ThreadExecutor {
-    fn execute(&self, round: OffloadedRound) {
+    fn execute(&self, job: Job) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(round);
+            let _ = tx.send(job);
         }
     }
 
@@ -157,24 +157,24 @@ impl InlineExecutor {
 }
 
 impl Executor for InlineExecutor {
-    /// Runs `round` on this thread. If this thread is already running a job (a round that
-    /// started a round), `round` is queued and runs right after the current one — never
+    /// Runs `job` on this thread. If this thread is already running a job (a round that
+    /// started a round), `job` is queued and runs right after the current one — never
     /// nested inside it (contract point 2).
-    fn execute(&self, round: OffloadedRound) {
+    fn execute(&self, job: Job) {
         if InlineExecutor::is_running() {
-            if let Err(job) = InlineExecutor::defer(Box::new(move || round.run())) {
-                job();
+            if let Err(queued) = InlineExecutor::defer(Box::new(move || job.run())) {
+                queued();
             }
             return;
         }
 
         if RUNNING.try_with(|flag| flag.set(true)).is_err() {
-            round.run();
+            job.run();
             return;
         }
         let _clear = ClearOnExit;
 
-        round.run();
+        job.run();
         while let Some(next) = QUEUED
             .try_with(|queue| queue.borrow_mut().pop_front())
             .ok()
@@ -189,8 +189,8 @@ impl Executor for InlineExecutor {
 
 #[cfg(test)]
 mod thread_executor_tests {
-    use crate::executor::{OffloadedJob, ThreadExecutor};
-    use crate::{Executor, OffloadedRound, Tick};
+    use crate::executor::{JobBody, ThreadExecutor};
+    use crate::{Executor, Job, Tick};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -199,7 +199,7 @@ mod thread_executor_tests {
 
     struct RecordingJob(Arc<Mutex<Vec<String>>>);
 
-    impl OffloadedJob for RecordingJob {
+    impl JobBody for RecordingJob {
         fn run(self: Box<Self>) {
             self.0
                 .lock()
@@ -217,7 +217,7 @@ mod thread_executor_tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let executor = ThreadExecutor::spawn(Duration::from_millis(10));
 
-        executor.execute(OffloadedRound::new(RecordingJob(log.clone())));
+        executor.execute(Job::new(RecordingJob(log.clone())));
         drop(executor);
 
         assert_eq!(*log.lock().unwrap(), ["reclaim-executor"]);
@@ -228,7 +228,7 @@ mod thread_executor_tests {
     fn a_round_dropped_without_running_is_abandoned() {
         let log = Arc::new(Mutex::new(Vec::new()));
 
-        let round = OffloadedRound::new(RecordingJob(log.clone()));
+        let round = Job::new(RecordingJob(log.clone()));
         drop(round); // never run
 
         assert_eq!(*log.lock().unwrap(), ["abandoned"]);
@@ -236,7 +236,7 @@ mod thread_executor_tests {
 
     struct KillTheThread;
 
-    impl OffloadedJob for KillTheThread {
+    impl JobBody for KillTheThread {
         fn run(self: Box<Self>) {
             panic!("The executor thread dies here");
         }
@@ -247,8 +247,8 @@ mod thread_executor_tests {
     #[test]
     fn a_round_sent_to_the_stop_executor_is_abandoned() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let first_round = OffloadedRound::new(KillTheThread);
-        let second_round = OffloadedRound::new(RecordingJob(log.clone()));
+        let first_round = Job::new(KillTheThread);
+        let second_round = Job::new(RecordingJob(log.clone()));
         let executor = ThreadExecutor::spawn(Duration::from_millis(10));
 
         executor.execute(first_round); //die
@@ -265,9 +265,9 @@ mod thread_executor_tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let executor = ThreadExecutor::spawn(Duration::from_secs(60));
 
-        executor.execute(OffloadedRound::new(KillTheThread));
+        executor.execute(Job::new(KillTheThread));
         for _ in 0..100 {
-            executor.execute(OffloadedRound::new(RecordingJob(log.clone())));
+            executor.execute(Job::new(RecordingJob(log.clone())));
         }
 
         while !executor.thread.as_ref().unwrap().is_finished() {
@@ -292,7 +292,7 @@ mod thread_executor_tests {
 
     struct SlowJob;
 
-    impl OffloadedJob for SlowJob {
+    impl JobBody for SlowJob {
         fn run(self: Box<Self>) {
             thread::sleep(Duration::from_micros(100));
         }
@@ -308,7 +308,7 @@ mod thread_executor_tests {
         executor.add_tick(Arc::downgrade(&tick));
 
         for _ in 0..2_000 {
-            executor.execute(OffloadedRound::new(SlowJob));
+            executor.execute(Job::new(SlowJob));
         }
         drop(executor);
 
@@ -339,7 +339,7 @@ mod thread_executor_tests {
 
     struct FinishesLate(Arc<AtomicUsize>);
 
-    impl OffloadedJob for FinishesLate {
+    impl JobBody for FinishesLate {
         fn run(self: Box<Self>) {
             thread::sleep(Duration::from_millis(50));
             self.0.fetch_add(1, Ordering::Relaxed);
@@ -353,7 +353,7 @@ mod thread_executor_tests {
         let finished = Arc::new(AtomicUsize::new(0));
         let executor = ThreadExecutor::spawn(Duration::from_secs(60));
 
-        executor.execute(OffloadedRound::new(FinishesLate(finished.clone())));
+        executor.execute(Job::new(FinishesLate(finished.clone())));
         drop(executor); // closes the channel, then waits for the thread
 
         assert_eq!(
@@ -369,7 +369,7 @@ mod thread_executor_tests {
         done: std::sync::mpsc::Sender<String>,
     }
 
-    impl OffloadedJob for DropsItsOwnExecutor {
+    impl JobBody for DropsItsOwnExecutor {
         fn run(mut self: Box<Self>) {
             self.go.recv().unwrap();
             drop(self.executor.take());
@@ -386,7 +386,7 @@ mod thread_executor_tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let executor = ThreadExecutor::spawn(Duration::from_secs(60));
 
-        executor.execute(OffloadedRound::new(DropsItsOwnExecutor {
+        executor.execute(Job::new(DropsItsOwnExecutor {
             executor: Some(executor.clone()),
             go: go_rx,
             done: done_tx,
@@ -406,8 +406,8 @@ mod thread_executor_tests {
 
 #[cfg(all(test, not(loom)))]
 mod inline_executor_tests {
-    use crate::executor::{InlineExecutor, OffloadedJob, RUNNING};
-    use crate::{Executor, OffloadedRound};
+    use crate::executor::{InlineExecutor, JobBody, RUNNING};
+    use crate::{Executor, Job};
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -415,15 +415,15 @@ mod inline_executor_tests {
     /// A test job: runs a closure. Abandoning it does nothing.
     struct FnJob(Box<dyn FnOnce() + Send>);
 
-    impl OffloadedJob for FnJob {
+    impl JobBody for FnJob {
         fn run(self: Box<Self>) {
             (self.0)()
         }
         fn abandon(self: Box<Self>) {}
     }
 
-    fn job(f: impl FnOnce() + Send + 'static) -> OffloadedRound {
-        OffloadedRound::new(FnJob(Box::new(f)))
+    fn job(f: impl FnOnce() + Send + 'static) -> Job {
+        Job::new(FnJob(Box::new(f)))
     }
 
     fn is_running() -> bool {

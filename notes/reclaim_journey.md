@@ -1372,3 +1372,22 @@ runs it at once (one level), and that round's own children queue behind it.
 **The lesson for the design pass** — a component that depends on another's behavior must
 state that behavior in the other's interface. Code that guards against an implementation
 "that might not follow our design" is a sign the design was never written down.
+
+## 45. "Every round sees every pile" — a rule that was only true by accident (2026-12-11)
+
+**How it surfaced** — tracing one object from `retire` to `reclaim`, the learner asked:
+"it will only work because FreeAll chooses to free all thread piles?" Yes. The domain,
+trigger and executor only *deliver* a round; what a round frees is the scheme's
+`run_round`. `FreeAll` takes every pile, so a quiet thread's objects get freed by the next
+tick — but nothing said a scheme must. A hazard-pointer `run_round` that scanned only the
+caller's pile would compile, pass its own tests, and leave the slow retirer's objects on
+its pile forever, with the tick firing on schedule.
+
+**Decided** — the rule goes into the `Reclaimer` contract, same principle as the executor
+(entry 44): a round examines every retired object on every thread's pile and the orphan; it
+may keep back what a reader still protects (HP re-pushes protected objects, epoch keeps the
+newer bags), but never leaves a pile unexamined. C5–C7 are built against it.
+
+**Why it matters for the blog** — "who frees" and "who pushes" are different questions.
+Pushing is per thread (my pile, no contention); taking is for everyone (a round empties
+every pile, usually on a thread that retired none of it).

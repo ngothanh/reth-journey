@@ -1,4 +1,4 @@
-use crate::executor::{Executor, InlineExecutor, OffloadedJob, OffloadedRound};
+use crate::executor::{Executor, InlineExecutor, Job, JobBody};
 use crate::root::RootRegistry;
 use crate::sync::AtomicPtr;
 use crate::trigger::Round;
@@ -40,18 +40,19 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// A domain with its own background thread: rounds are sent to that thread, so a
     /// retiring thread only pays for one channel send.
     ///
-    /// The thread also checks the deadline once a second, so retired objects are freed
-    /// within the period plus one poll (3 s by default) even when retires stop. The thread
-    /// stops when the domain is dropped.
+    /// The thread also checks the deadline every `offload_check_interval`, so retired
+    /// objects are freed within `max_round_interval + offload_check_interval` (3 s by
+    /// default) even when retires stop. The thread stops when the domain is dropped.
     pub fn with_offload(scheme: R) -> Self {
-        Self::with(scheme, ThreadExecutor::spawn(Duration::from_secs(1)))
+        let check_every = scheme.config().offload_check_interval;
+        Self::with(scheme, ThreadExecutor::spawn(check_every))
     }
 
     /// Like [`Domain::with_offload`], but on an executor shared with other domains: one
     /// background thread runs the rounds and checks the deadlines of all of them.
     ///
-    /// The deadline is the period plus the executor's poll. The executor holds only a weak
-    /// reference to each domain: it never keeps a domain alive.
+    /// The deadline is `max_round_interval` plus however often that executor ticks. The
+    /// executor holds only a weak reference to each domain: it never keeps a domain alive.
     pub fn with_executor(scheme: R, executor: Arc<dyn Executor>) -> Self {
         Self::with(scheme, executor)
     }
@@ -133,10 +134,11 @@ impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
     /// Hands `round` to this domain's executor. The executor's contract covers the rest:
     /// it never blocks, and a round started inside a running round runs after it.
     fn submit(self: &Arc<Self>, round: Round) {
-        if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > 10 {
+        let soft_limit = self.scheme.config().executor_queue_soft_limit;
+        if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > soft_limit {
             self.backlog_warnings.fetch_add(1, Ordering::Relaxed);
         }
-        self.executor.execute(OffloadedRound::new(RoundJob {
+        self.executor.execute(Job::new(RoundJob {
             weak: Arc::downgrade(self),
             round,
         }));
@@ -150,7 +152,7 @@ struct RoundJob<R> {
     round: Round,
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> OffloadedJob for RoundJob<R> {
+impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
     fn run(self: Box<Self>) {
         let Some(inner) = self.weak.upgrade() else {
             return; // the domain is gone: its scheme freed everything when it dropped
@@ -253,11 +255,11 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        max_chain_depth, Boom, ChainNode, FreeAll, Node, RetiresBoomInto, NEVER,
+        a_round_every, no_time_rounds, Boom, ChainNode, FreeAll, Node, RetiresBoomInto,
     };
-    use crate::trigger::THRESHOLD_FLOOR;
-    use crate::{InlineExecutor, RetireLink};
-    use crate::{Leak, OffloadedRound};
+    use crate::ReclaimConfig;
+    use crate::RetireLink;
+    use crate::{Job, Leak};
     use Ordering::Relaxed;
 
     struct NotClone; // a scheme-like type that cannot be cloned
@@ -318,7 +320,7 @@ mod tests {
         /// round, so the node waits on its pile and `FreeAll`'s `Drop` frees it. (A
         /// `Domain<Leak>` here leaked the node on purpose, and Miri reported it.)
         fn freeing_domain() -> Domain<FreeAll> {
-            Domain::new(FreeAll::new(THRESHOLD_FLOOR, NEVER))
+            Domain::new(FreeAll::new(no_time_rounds()))
         }
         use std::ptr::null_mut;
 
@@ -408,25 +410,7 @@ mod tests {
         }
     }
 
-    struct CountingExecutor {
-        counter: AtomicUsize,
-    }
-
-    impl Executor for CountingExecutor {
-        fn execute(&self, _round: OffloadedRound) {}
-
-        fn add_tick(&self, _tick: Weak<dyn Tick>) {
-            self.counter.fetch_add(1, Relaxed);
-        }
-    }
-
-    impl CountingExecutor {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                counter: AtomicUsize::new(0),
-            })
-        }
-    }
+    use crate::test_support::CountingExecutor;
 
     /// Two domains given one executor both register a tick with it, and neither makes its
     /// own: the test and the two domains are the executor's only three owners.
@@ -462,6 +446,10 @@ mod tests {
 
         unsafe fn retire<T: Retirable>(&self, _obj: *mut T) -> Option<Round> {
             None
+        }
+
+        fn config(&self) -> &ReclaimConfig {
+            &ReclaimConfig::DEFAULT
         }
 
         fn tick(&self) -> Option<Round> {
@@ -512,7 +500,7 @@ mod tests {
             let node = Box::into_raw(Node::boxed(value, &drops));
             unsafe { domain.retire(node) };
         };
-        let domain = Domain::new(FreeAll::new(1000, NEVER));
+        let domain = Domain::new(FreeAll::new(no_time_rounds()));
         (0..999).for_each(|i| {
             retire_one(i, &domain);
         });
@@ -525,7 +513,7 @@ mod tests {
     #[test]
     fn correctly_round_report_with_panic() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let domain = Domain::new(FreeAll::new(1000, NEVER));
+        let domain = Domain::new(FreeAll::new(no_time_rounds()));
         for i in 0..1000 {
             if i == 100 || i == 500 || i == 900 {
                 let boom = Box::into_raw(Boom::boxed(&drops));
@@ -569,22 +557,23 @@ mod tests {
         next
     }
 
-    /// 20 chains of 500: every round frees one node of each chain, and those 20 nodes
-    /// retire their 20 children, which is the next count update (every 20th push) and,
-    /// with period 0, the next round. That round starts inside the current one, so it is
-    /// queued and runs after it: the stack never holds more than one `reclaim`.
+    /// 20 chains of 500, and a round every 20 retires: every round frees one node of each
+    /// chain, and those 20 nodes retire their 20 children — the next round. That round
+    /// starts inside the current one, so it is queued and runs after it: the stack never
+    /// holds more than one `reclaim`.
     ///
-    /// One chain would stall: one push per round never reaches the 20th.
+    /// One chain would stall: one retire per round never reaches the next count update
+    /// (the local count batch is 20).
     ///
     /// Negative control (run 2026-12-09, executor contract): `InlineExecutor::execute`
     /// running a job at once instead of queueing it while one runs fails with depth 500
     /// instead of 1.
     #[test]
     fn a_long_chain_is_freed_one_round_deep() {
-        const CHAINS: usize = 20; // = BATCH: the 20 heads start the first round
+        const CHAINS: usize = 20; // one local count batch: the 20 heads start the first round
         const LEN: usize = 500;
         let drops = Arc::new(AtomicUsize::new(0));
-        let domain = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
+        let domain = Domain::new(FreeAll::new(a_round_every(CHAINS)));
 
         let heads: Vec<*mut ChainNode> = (0..CHAINS)
             .map(|_| build_chain(LEN, &domain, &drops))
@@ -595,7 +584,11 @@ mod tests {
         }
 
         assert_eq!(drops.load(Relaxed), CHAINS * LEN, "the chain stalled");
-        assert_eq!(max_chain_depth(), 1, "rounds nested instead of queueing");
+        assert_eq!(
+            ChainNode::max_chain_depth(),
+            1,
+            "rounds nested instead of queueing"
+        );
     }
 
     /// X's round frees objects that retire `Boom`s into Y. Y's round starts inside X's
@@ -607,8 +600,10 @@ mod tests {
     #[test]
     fn a_failure_is_charged_to_the_domain_whose_round_it_was() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let x = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
-        let y = Domain::new(FreeAll::new(THRESHOLD_FLOOR, 0));
+        // A round every 20 retires in each: 20 objects into X start X's round, and their 20
+        // Booms into Y start Y's.
+        let x = Domain::new(FreeAll::new(a_round_every(20)));
+        let y = Domain::new(FreeAll::new(a_round_every(20)));
 
         for _ in 0..20 {
             let object = Box::into_raw(Box::new(RetiresBoomInto {
@@ -629,5 +624,233 @@ mod tests {
         assert_eq!(y.failed_reclaims(), 20);
         assert_eq!(x.failed_rounds(), 0, "Y's failures were charged to X");
         assert_eq!(x.failed_reclaims(), 0, "Y's failures were charged to X");
+    }
+
+    /// Offloaded rounds finish on another thread, at their own pace: a test waits for
+    /// what it expects, and fails (instead of hanging) if it never comes.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        // Miri runs everything far slower, on its own clock: give it much longer.
+        let limit = if cfg!(miri) { 3_600 } else { 10 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(limit);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting: {what}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// With an executor, every round runs on the executor's thread, not on the thread that
+    /// retired: the test thread frees nothing, so its `ChainNode::reclaim` depth stays 0.
+    ///
+    /// The test waits for all 2,000 drops before asserting: retire only sends the first
+    /// round, and the rest of the chain is freed later, on the executor thread. Dropping
+    /// the test's `Domain` would not wait for it either — every node holds a clone.
+    ///
+    /// Negative control (run 2026-12-10): `Domain::new` (inline) instead of
+    /// `with_executor` → every round runs on the test thread, depth 1.
+    #[test]
+    fn offload_frees_on_another_thread() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::with_executor(
+            FreeAll::new(a_round_every(20)),
+            // A long poll: no tick during the test; every round comes from a retire.
+            ThreadExecutor::spawn(Duration::from_secs(3600)),
+        );
+
+        let heads: Vec<*mut ChainNode> =
+            (0..20).map(|_| build_chain(100, &domain, &drops)).collect();
+        for head in heads {
+            // SAFETY: a head is reachable from no root, retired once, and not used again.
+            unsafe { domain.retire(head) };
+        }
+
+        wait_until("all 2,000 nodes freed", || drops.load(Relaxed) == 2_000);
+        assert_eq!(
+            ChainNode::max_chain_depth(),
+            0,
+            "a round ran on the test thread"
+        );
+    }
+
+    /// On an offload domain, rounds started inside a round on the executor thread go back
+    /// through its own channel (contract point 2) — and none is lost or stuck there: once the
+    /// chain is freed, every job that reached the executor has started (`backlog == 0`) and
+    /// every round has ended (`rounds_in_progress() == 0`).
+    ///
+    /// Negative control (run 2026-12-10): `RoundJob::run` without its `backlog` decrement
+    /// → backlog stays above 0, "timed out waiting: every job started, every round ended".
+    #[test]
+    fn an_offloaded_chain_leaves_no_job_behind() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::with_executor(
+            FreeAll::new(a_round_every(20)),
+            ThreadExecutor::spawn(Duration::from_secs(3600)), // no tick during the test
+        );
+
+        let heads: Vec<*mut ChainNode> =
+            (0..20).map(|_| build_chain(50, &domain, &drops)).collect();
+        for head in heads {
+            // SAFETY: a head is reachable from no root, retired once, and not used again.
+            unsafe { domain.retire(head) };
+        }
+
+        wait_until("all 1,000 nodes freed", || drops.load(Relaxed) == 1_000);
+        wait_until("every job started, every round ended", || {
+            domain.inner.backlog.load(Relaxed) == 0 && domain.inner.scheme.rounds_in_progress() == 0
+        });
+    }
+
+    /// A slow retirer — a thread that retires a few objects and then stops — never reaches
+    /// a count update (every 20th push), so `retire` never starts a round. On an offload
+    /// domain the executor's tick asks the trigger on its own, every poll, and once the
+    /// deadline has passed the round runs whatever the count is. So the object is freed
+    /// within period + poll: the promise on `with_offload` and `with_executor`.
+    ///
+    ///   t = 0      domain built: `due` = 0 + period (50 ms); one retire, count stays 0
+    ///   t = 20, 40 ticks: not due yet
+    ///   t = 60     first tick after 50 ms: due → round → freed
+    ///
+    /// Negative control (run 2026-12-11): `Inner::tick` doing nothing → the node is never
+    /// freed, "timed out waiting: freed by a tick".
+    #[test]
+    fn a_slow_retirer_is_freed_within_period_plus_poll() {
+        let period = Duration::from_millis(50);
+        let poll = Duration::from_millis(20);
+        let slack = Duration::from_millis(100); // the executor thread may wake late on a busy machine
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let start = std::time::Instant::now(); // before the domain: `due` is set when it is built
+        let domain = Domain::with_executor(
+            FreeAll::new(ReclaimConfig {
+                max_round_interval: period, // the default round_threshold (1000) is never reached
+                ..ReclaimConfig::DEFAULT
+            }),
+            ThreadExecutor::spawn(poll),
+        );
+
+        let node = Box::into_raw(Node::boxed(0, &drops));
+        // SAFETY: `node` is new, reachable from no root, retired once, and not used again.
+        unsafe { domain.retire(node) }; // 1 retire: no count update, no round from retire
+
+        wait_until("freed by a tick", || drops.load(Relaxed) == 1);
+        let elapsed = start.elapsed();
+
+        if !cfg!(miri) {
+            // Miri's clock is not real time: only "it is freed" holds there.
+            assert!(
+                elapsed >= period,
+                "freed after {elapsed:?}, before the {period:?} deadline: not the time trigger"
+            );
+            assert!(
+                elapsed <= period + poll + slack,
+                "freed after {elapsed:?}: later than period + poll ({:?})",
+                period + poll
+            );
+        }
+    }
+
+    /// Two domains share one executor: its timer ticks both, so a slow retirer in each is
+    /// freed with no retire to start a round. Then one domain is dropped: the executor held
+    /// it only weakly, so the drop really frees it, and the other domain keeps being ticked
+    /// without it.
+    ///
+    /// Negative controls (run 2026-12-11): `with` skipping `add_tick` → "timed out waiting:
+    /// both domains ticked"; a hidden clone of `a` (`std::mem::forget(a.clone())`) →
+    /// "timed out waiting: `a` really freed when dropped".
+    #[test]
+    fn two_domains_on_one_executor_are_both_ticked_and_a_dropped_one_is_let_go() {
+        let config = ReclaimConfig {
+            max_round_interval: Duration::from_millis(20),
+            ..ReclaimConfig::DEFAULT
+        };
+        let executor = ThreadExecutor::spawn(Duration::from_millis(10));
+        let (drops_a, drops_b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let a = Domain::with_executor(FreeAll::new(config.clone()), executor.clone());
+        let b = Domain::with_executor(FreeAll::new(config), executor.clone());
+
+        let retire_one = |domain: &Domain<FreeAll>, drops: &Arc<AtomicUsize>| {
+            let node = Box::into_raw(Node::boxed(0, drops));
+            // SAFETY: `node` is new, reachable from no root, retired once, and not used again.
+            unsafe { domain.retire(node) }; // one retire: only a tick can free it
+        };
+
+        // Both are ticked.
+        retire_one(&a, &drops_a);
+        retire_one(&b, &drops_b);
+        wait_until("both domains ticked", || {
+            drops_a.load(Relaxed) == 1 && drops_b.load(Relaxed) == 1
+        });
+
+        // `a` is dropped: the domain itself must go. Watched through a Weak, not through its
+        // objects — a tick frees objects whether or not anything still holds the domain.
+        let a_inner = Arc::downgrade(&a.inner);
+        drop(a);
+        wait_until("`a` really freed when dropped", || a_inner.upgrade().is_none());
+
+        // `b` is still ticked, without `a`.
+        retire_one(&b, &drops_b);
+        wait_until("`b` still ticked after `a` is gone", || drops_b.load(Relaxed) == 2);
+    }
+
+    /// An executor that is stuck: it keeps every job it is given and runs none.
+    struct HoldingExecutor {
+        held: Mutex<Vec<Job>>,
+    }
+
+    impl Executor for HoldingExecutor {
+        fn execute(&self, job: Job) {
+            self.held.lock().unwrap().push(job);
+        }
+        fn add_tick(&self, _tick: Weak<dyn Tick>) {}
+    }
+
+    /// A stuck executor: rounds pile up in it. The 11th waiting round passes 10, so the
+    /// warning fires once. Then the executor lets go of its jobs without running them: each
+    /// `Job`'s `Drop` abandons its round — backlog back to 0, every round ended, nothing
+    /// freed — and the counts those rounds took come back, so a later round frees it all.
+    ///
+    /// Negative controls (run 2026-12-11): `RoundJob::abandon` without its `backlog`
+    /// decrement → backlog stays 11; without `abandon_round` → 11 rounds stay in progress
+    /// (the state in which `cleanup()` would wait forever).
+    #[test]
+    fn a_stuck_executor_warns_and_its_dropped_jobs_give_their_rounds_back() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let executor = Arc::new(HoldingExecutor {
+            held: Mutex::new(Vec::new()),
+        });
+        // A round every 20 retires: 220 retires send 11 rounds.
+        let domain = Domain::with_executor(FreeAll::new(a_round_every(20)), executor.clone());
+
+        for i in 0..220 {
+            let node = Box::into_raw(Node::boxed(i, &drops));
+            // SAFETY: `node` is new, reachable from no root, retired once, and not used again.
+            unsafe { domain.retire(node) };
+        }
+
+        // 11 rounds sent, none run.
+        assert_eq!(executor.held.lock().unwrap().len(), 11);
+        assert_eq!(domain.inner.backlog.load(Relaxed), 11);
+        assert_eq!(domain.inner.backlog_warnings.load(Relaxed), 1, "warned at the 11th only");
+        assert_eq!(domain.inner.scheme.rounds_in_progress(), 11);
+        assert_eq!(drops.load(Relaxed), 0);
+
+        // The executor lets go of them unrun (dropped outside its lock).
+        let held = std::mem::take(&mut *executor.held.lock().unwrap());
+        drop(held);
+
+        assert_eq!(domain.inner.backlog.load(Relaxed), 0, "an abandoned job left backlog");
+        assert_eq!(
+            domain.inner.scheme.rounds_in_progress(),
+            0,
+            "an abandoned round never ended"
+        );
+        assert_eq!(drops.load(Relaxed), 0, "an abandoned round freed something");
+
+        // Their counts came back: one direct round frees all 220.
+        let round = domain.inner.scheme.take_round_now().unwrap();
+        let _ = domain.inner.scheme.run_round(round);
+        assert_eq!(drops.load(Relaxed), 220);
     }
 }

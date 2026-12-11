@@ -1,16 +1,39 @@
 //! Objects shared by the unit tests and the loom models.
 
 use crate::sync::{AtomicUsize, Ordering};
-use crate::{Domain, Retirable, RetireLink};
+use crate::{Domain, Executor, Job, Retirable, RetireLink, Tick};
 use std::cell;
 
 #[cfg(loom)]
 pub(crate) use loom::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 #[cfg(not(loom))]
 pub(crate) use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
+use std::time::Duration;
 
-pub(crate) const NEVER: u64 = 3_600 * 1_000_000_000;
+/// A `max_round_interval` no test lasts: rounds then come only from the count. (Not the
+/// default 2 s: under Miri, 1000 retires take longer than that, and a time round fired early.)
+pub(crate) const NEVER: Duration = Duration::from_secs(3_600);
+
+/// The default settings, with no time rounds during a test.
+pub(crate) fn no_time_rounds() -> crate::ReclaimConfig {
+    crate::ReclaimConfig {
+        max_round_interval: NEVER,
+        ..crate::ReclaimConfig::DEFAULT
+    }
+}
+
+/// A round every `n` retires on one thread (a count round), and none because of time.
+/// `n` should be a multiple of `local_count_batch_size` (20): rounds can only start when a
+/// thread adds its local count to the shared one.
+pub(crate) fn a_round_every(n: usize) -> crate::ReclaimConfig {
+    crate::ReclaimConfig {
+        round_threshold: n,
+        max_round_interval: NEVER,
+        ..crate::ReclaimConfig::DEFAULT
+    }
+}
 
 pub(crate) struct ChainNode {
     pub(crate) link: RetireLink,
@@ -88,7 +111,9 @@ unsafe impl Retirable for Node {
     }
 
     unsafe fn reclaim(ptr: *mut Self) {
-        drop(Box::from_raw(ptr));
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
     }
 }
 
@@ -199,9 +224,11 @@ thread_local! {
     };
 }
 
-/// The deepest `ChainNode::reclaim` nesting seen on this thread.
-pub(crate) fn max_chain_depth() -> usize {
-    CHAIN_DEPTH.with(|d| d.max.get())
+impl ChainNode {
+    /// The deepest `ChainNode::reclaim` nesting seen on this thread.
+    pub(crate) fn max_chain_depth() -> usize {
+        CHAIN_DEPTH.with(|d| d.max.get())
+    }
 }
 
 /// The test scheme: frees every retired object at every round.
@@ -211,18 +238,35 @@ pub(crate) fn max_chain_depth() -> usize {
 pub(crate) struct FreeAll {
     piles: std::sync::Arc<crate::thread_piles::ThreadPiles>,
     trigger: crate::trigger::Trigger,
-    /// Below `THRESHOLD_FLOOR` (1000) the trigger uses the floor instead.
-    threshold: isize,
+    config: crate::ReclaimConfig,
+}
+
+pub(crate) struct CountingExecutor {
+    pub(crate) counter: AtomicUsize,
+}
+
+impl Executor for CountingExecutor {
+    fn execute(&self, _job: Job) {}
+
+    fn add_tick(&self, _tick: Weak<dyn Tick>) {
+        self.counter.fetch_add(1, Relaxed);
+    }
+}
+
+impl CountingExecutor {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            counter: AtomicUsize::new(0),
+        })
+    }
 }
 
 impl FreeAll {
-    /// `period`: the time-round period in ns. `trigger::PERIOD_NS` normally; 0 makes every
-    /// count update (every `BATCH`-th retire) and every `tick` start a time round.
-    pub(crate) fn new(threshold: isize, period: u64) -> Self {
+    pub(crate) fn new(config: crate::ReclaimConfig) -> Self {
         FreeAll {
             piles: crate::thread_piles::ThreadPiles::new(),
-            trigger: crate::trigger::Trigger::new(period),
-            threshold,
+            trigger: crate::trigger::Trigger::new(&config),
+            config,
         }
     }
 
@@ -263,14 +307,25 @@ unsafe impl crate::Reclaimer for FreeAll {
 
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<crate::trigger::Round> {
         // SAFETY: the caller keeps `retire`'s promises, which are `push`'s.
-        let counted = unsafe { self.piles.mine().push(obj) }?;
-        self.trigger
-            .on_retire(counted, self.threshold, crate::clock::now_ns)
+        let batch = self.config.local_count_batch_size as isize;
+        let counted = unsafe { self.piles.mine().push(obj, batch) }?;
+        self.trigger.on_retire(
+            counted,
+            self.config.round_threshold as isize,
+            crate::clock::now_ns,
+        )
+    }
+
+    fn config(&self) -> &crate::ReclaimConfig {
+        &self.config
     }
 
     fn tick(&self) -> Option<crate::trigger::Round> {
-        self.trigger
-            .on_retire(0, self.threshold, crate::clock::now_ns)
+        self.trigger.on_retire(
+            0,
+            self.config.round_threshold as isize,
+            crate::clock::now_ns,
+        )
     }
 
     fn run_round(&self, round: crate::trigger::Round) -> crate::RoundReport {
@@ -305,14 +360,11 @@ impl Drop for FreeAll {
 
 #[cfg(all(test, not(loom)))]
 mod free_all_tests {
-    use super::{Boom, FreeAll, Node, NEVER};
-    use crate::trigger::THRESHOLD_FLOOR;
-    use crate::{Reclaimer, Retirable, RetireLink};
+    use super::{no_time_rounds, Boom, FreeAll, Node};
+    use crate::ReclaimConfig;
+    use crate::Reclaimer;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-
-    /// A period no test lasts: no time round can start by itself. Not `PERIOD_NS` (2 s):
-    /// under Miri, 1000 retires take longer than that, and a time round fired early.
 
     fn retire_node(scheme: &FreeAll, drops: &Arc<AtomicUsize>) -> Option<crate::trigger::Round> {
         let node = Box::into_raw(Node::boxed(0, drops));
@@ -322,9 +374,9 @@ mod free_all_tests {
 
     #[test]
     fn a_round_starts_at_the_threshold_and_frees_everything() {
-        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let scheme = FreeAll::new(no_time_rounds());
         let drops = Arc::new(AtomicUsize::new(0));
-        let threshold = THRESHOLD_FLOOR as usize;
+        let threshold = ReclaimConfig::DEFAULT.round_threshold;
 
         for _ in 0..threshold - 1 {
             assert!(
@@ -345,7 +397,7 @@ mod free_all_tests {
 
     #[test]
     fn the_report_counts_panics_and_keeps_the_first() {
-        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let scheme = FreeAll::new(no_time_rounds());
         let drops = Arc::new(AtomicUsize::new(0));
 
         for i in 0..10 {
@@ -373,13 +425,16 @@ mod free_all_tests {
 
     #[test]
     fn a_tick_past_the_deadline_starts_a_round() {
-        let scheme = FreeAll::new(THRESHOLD_FLOOR, 0); // the deadline is always past
+        let scheme = FreeAll::new(ReclaimConfig {
+            max_round_interval: std::time::Duration::ZERO, // the deadline is always past
+            ..ReclaimConfig::DEFAULT
+        });
         let drops = Arc::new(AtomicUsize::new(0));
 
         for _ in 0..5 {
             assert!(
                 retire_node(&scheme, &drops).is_none(),
-                "5 retires are below BATCH"
+                "5 retires are below one local count batch"
             );
         }
         let round = scheme.tick().expect("no round past the deadline");
@@ -394,9 +449,9 @@ mod free_all_tests {
 
     #[test]
     fn an_abandoned_round_frees_nothing_and_gives_its_count_back() {
-        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let scheme = FreeAll::new(no_time_rounds());
         let drops = Arc::new(AtomicUsize::new(0));
-        let threshold = THRESHOLD_FLOOR as usize;
+        let threshold = ReclaimConfig::DEFAULT.round_threshold;
 
         for _ in 0..threshold - 1 {
             retire_node(&scheme, &drops);
@@ -411,16 +466,17 @@ mod free_all_tests {
         );
         assert_eq!(scheme.rounds_in_progress(), 0);
 
-        // The count came back: the next count update (BATCH retires) is over the threshold.
-        let next = (0..crate::thread_piles::BATCH).find_map(|_| retire_node(&scheme, &drops));
+        // The count came back: the next count update (one local batch) is over the threshold.
+        let batch = ReclaimConfig::DEFAULT.local_count_batch_size;
+        let next = (0..batch).find_map(|_| retire_node(&scheme, &drops));
         let round = next.expect("the abandoned round's count was lost");
         scheme.run_round(round);
-        assert_eq!(drops.load(Ordering::Relaxed), threshold + 20);
+        assert_eq!(drops.load(Ordering::Relaxed), threshold + batch);
     }
 
     #[test]
     fn take_round_now_always_starts_a_round() {
-        let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+        let scheme = FreeAll::new(no_time_rounds());
         let drops = Arc::new(AtomicUsize::new(0));
 
         retire_node(&scheme, &drops);
@@ -437,7 +493,7 @@ mod free_all_tests {
     fn dropping_the_scheme_frees_what_is_left() {
         let drops = Arc::new(AtomicUsize::new(0));
         {
-            let scheme = FreeAll::new(THRESHOLD_FLOOR, NEVER);
+            let scheme = FreeAll::new(no_time_rounds());
             for _ in 0..5 {
                 retire_node(&scheme, &drops);
             }
@@ -475,7 +531,7 @@ mod free_all_tests {
     /// (`iter().skip(1)`) fails this test with 1 drop instead of 2.
     #[test]
     fn a_round_frees_what_was_retired_during_thread_exit() {
-        let scheme = Arc::new(FreeAll::new(THRESHOLD_FLOOR, NEVER));
+        let scheme = Arc::new(FreeAll::new(no_time_rounds()));
         let drops = Arc::new(AtomicUsize::new(0));
 
         {

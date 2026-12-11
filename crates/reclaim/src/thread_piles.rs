@@ -7,13 +7,12 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-pub(crate) const BATCH: isize = 20;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ThreadPile {
     pile: RetiredList,
     in_used: AtomicBool,
-    since_flushed: AtomicIsize,
+    local_count: AtomicIsize,
     next: UnsafeCell<*const CachePadded<ThreadPile>>,
 }
 
@@ -34,7 +33,7 @@ unsafe impl Send for ThreadPiles {}
 //   `ThreadPiles`, and only read after that.
 // - The piles it and the list point to are shared by many threads: an owner pushes while
 //   a round takes, and `claim` walks piles other threads are using. Every field written
-//   after a pile is published (`pile`, `in_used`, `since_flushed`) is an atomic; `next`
+//   after a pile is published (`pile`, `in_used`, `local_count`) is an atomic; `next`
 //   is written only before the pile is published. Piles, the orphan included, are freed
 //   only in `drop`, which runs after the last owner is gone, so no other thread can still
 //   reach them.
@@ -60,23 +59,26 @@ impl ThreadPile {
         ThreadPile {
             pile: RetiredList::new(),
             in_used: AtomicBool::new(in_used),
-            since_flushed: AtomicIsize::new(0),
+            local_count: AtomicIsize::new(0),
             next: UnsafeCell::new(null()),
         }
     }
 
+    /// Pushes `obj`, and counts it locally. Every `batch`-th push returns `Some(batch)`: the
+    /// caller adds that many to the shared count (`ReclaimConfig::local_count_batch_size`).
+    ///
     /// # Safety
     ///
     /// The same promises as `RetiredList::push`.
-    pub(crate) unsafe fn push<T: Retirable>(&self, obj: *mut T) -> Option<isize> {
+    pub(crate) unsafe fn push<T: Retirable>(&self, obj: *mut T, batch: isize) -> Option<isize> {
         // SAFETY: the caller keeps `RetiredList::push`'s promises; counting the push
         // changes none of them.
         unsafe {
             self.pile.push(obj);
         }
-        if self.since_flushed.fetch_add(1, Ordering::Relaxed) + 1 == BATCH {
-            self.since_flushed.fetch_sub(BATCH, Ordering::Relaxed);
-            Some(BATCH)
+        if self.local_count.fetch_add(1, Ordering::Relaxed) + 1 == batch {
+            self.local_count.fetch_sub(batch, Ordering::Relaxed);
+            Some(batch)
         } else {
             None
         }
@@ -331,7 +333,7 @@ mod tests {
             let pile = cur.mine();
             let mut count = 0;
             (0..40)
-                .map(|i| unsafe { pile.push(Item::new_raw(i)) })
+                .map(|i| unsafe { pile.push(Item::new_raw(i), 20) })
                 .for_each(|o| {
                     if o.is_some() {
                         unsafe { RetiredList::free_all(pile.take_all()) };
@@ -407,7 +409,7 @@ mod tests {
             self.mine_was_gone
                 .store(MINE.try_with(|_| ()).is_err(), Ordering::Relaxed);
             // SAFETY: `node` came from `Box::into_raw` and is retired once, here.
-            let _ = unsafe { self.piles.mine().push(self.node) };
+            let _ = unsafe { self.piles.mine().push(self.node, 20) };
         }
     }
 
@@ -565,7 +567,7 @@ mod loom_tests {
                         let pile = piles.claim();
                         let node = Box::into_raw(Node::boxed(i, &drops));
                         // SAFETY: `node` came from `Box::into_raw` and is retired once.
-                        let _ = unsafe { pile.push(node) };
+                        let _ = unsafe { pile.push(node, 20) };
                         pile.release();
                     })
                 })

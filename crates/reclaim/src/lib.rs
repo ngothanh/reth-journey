@@ -1,3 +1,4 @@
+mod config;
 mod domain;
 mod guard;
 mod leak;
@@ -15,6 +16,7 @@ mod test_support;
 mod trigger;
 mod thread_piles;
 
+pub use config::*;
 pub use domain::*;
 pub use executor::*;
 pub use guard::*;
@@ -118,12 +120,12 @@ pub mod bench_internals {
     impl Trigger {
         #[allow(clippy::new_without_default)]
         pub fn new() -> Self {
-            Trigger(crate::trigger::Trigger::new(crate::trigger::PERIOD_NS))
+            Trigger(crate::trigger::Trigger::new(&crate::ReclaimConfig::DEFAULT))
         }
 
         #[inline]
         pub fn on_retire(&self, num: isize, now: impl FnOnce() -> u64) {
-            if let Some(round) = self.0.on_retire(num, crate::trigger::THRESHOLD_FLOOR, now) {
+            if let Some(round) = self.0.on_retire(num, crate::ReclaimConfig::DEFAULT.round_threshold as isize, now) {
                 let taken = round.taken();
                 self.0.end_round(round, taken);
             }

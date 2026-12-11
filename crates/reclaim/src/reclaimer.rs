@@ -145,8 +145,20 @@ pub unsafe trait Reclaimer {
     /// - the caller does not use `obj` after this call.
     unsafe fn retire<T: Retirable>(&self, obj: *mut T) -> Option<Round>;
 
+    /// This scheme's settings. The domain reads its own (`executor_queue_soft_limit`,
+    /// `offload_check_interval`) from here, so they are set in one place.
+    fn config(&self) -> &crate::ReclaimConfig;
+
     fn tick(&self) -> Option<Round>;
 
+    /// Runs a round the caller owns: frees what is safe to free, calls `end_round`, and
+    /// returns what panicked instead of re-raising it.
+    ///
+    /// A round examines **every** retired object the scheme holds — on every thread's pile
+    /// and the orphan, not only the calling thread's. It may keep back an object a reader
+    /// still protects (for a later round), but it must never leave a pile unexamined: the
+    /// domain's deadline (the executor's tick, `cleanup`) frees a quiet thread's objects only
+    /// because every round sees everything.
     fn run_round(&self, round: Round) -> RoundReport;
 
     fn abandon_round(&self, round: Round);
