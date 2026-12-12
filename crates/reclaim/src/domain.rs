@@ -1,26 +1,21 @@
 use crate::executor::{Executor, InlineExecutor, Job, JobBody};
 use crate::root::RootRegistry;
-use crate::sync::AtomicPtr;
+use crate::sync::{AtomicBool, AtomicPtr};
 use crate::trigger::Round;
 use crate::{Reclaimer, Retirable, Root, ThreadExecutor, Tick};
+#[cfg(loom)]
+use loom::thread_local;
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::thread::Thread;
+use std::time::Duration;
 
 pub struct Domain<R> {
     inner: Arc<Inner<R>>,
-}
-
-struct Inner<R> {
-    scheme: R,
-    roots: RootRegistry,
-    executor: Arc<dyn Executor>,
-    backlog: AtomicUsize,
-    backlog_warnings: AtomicUsize,
-    failed_rounds: AtomicUsize,
-    failed_reclaims: AtomicUsize,
-    first_failure: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
@@ -75,6 +70,42 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
 
         Domain { inner }
     }
+
+    /// Gives a reader a guard from this domain's scheme.
+    ///
+    /// A reader takes one before it reads, and protects through a root with it.
+    pub fn guard(&self) -> R::Guard {
+        self.inner.scheme.guard()
+    }
+
+    /// Hands an object to this domain's scheme: "I am done with it."
+    ///
+    /// The object is not freed here. The scheme frees it later, when no
+    /// reader can still hold it.
+    ///
+    /// # Safety
+    ///
+    /// The caller promises:
+    ///
+    /// 1. No new reader can get the address of `obj` from any root.
+    /// 2. `obj` is handed to `retire` only once.
+    /// 3. The caller does not use `obj` after this call.
+    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {
+        #[cfg(debug_assertions)]
+        assert!(
+            !self.inner.roots.any_root_holds(obj.cast()),
+            "retire: a root still holds this object (Rule 1 is broken)"
+        );
+        // SAFETY: `Reclaimer::retire` asks for the same three promises that
+        // this function asks of its own caller, and we pass `obj` on unchanged.
+        if let Some(round) = unsafe { self.inner.scheme.retire(obj) } {
+            self.dispatch(round);
+        }
+    }
+
+    fn dispatch(&self, round: Round) {
+        self.inner.submit(round);
+    }
 }
 
 impl<R> Domain<R> {
@@ -121,56 +152,31 @@ impl<R> Domain<R> {
     }
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
-    fn tick(self: Arc<Self>) {
-        if let Some(round) = self.scheme.tick() {
-            self.submit(round);
+impl<R> Clone for Domain<R> {
+    fn clone(&self) -> Self {
+        Domain {
+            inner: self.inner.clone(),
         }
     }
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
-    /// Hands `round` to this domain's executor. The executor's contract covers the rest:
-    /// it never blocks, and a round started inside a running round runs after it.
-    fn submit(self: &Arc<Self>, round: Round) {
-        let soft_limit = self.scheme.config().executor_queue_soft_limit;
-        if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > soft_limit {
-            self.backlog_warnings.fetch_add(1, Ordering::Relaxed);
-        }
-        self.executor.execute(Job::new(RoundJob {
-            weak: Arc::downgrade(self),
-            round,
-        }));
-    }
-}
-
-/// One round of one domain, handed to an executor. Holds the domain weakly: a queued job
-/// never keeps a domain alive.
-struct RoundJob<R> {
-    weak: Weak<Inner<R>>,
-    round: Round,
-}
-
-impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
-    fn run(self: Box<Self>) {
-        let Some(inner) = self.weak.upgrade() else {
-            return; // the domain is gone: its scheme freed everything when it dropped
-        };
-        inner.backlog.fetch_sub(1, Ordering::Relaxed); // backlog = waiting, not started
-        inner.run_and_record(self.round);
-    }
-
-    fn abandon(self: Box<Self>) {
-        let Some(inner) = self.weak.upgrade() else {
-            return;
-        };
-        inner.backlog.fetch_sub(1, Ordering::Relaxed);
-        inner.scheme.abandon_round(self.round);
-    }
+struct Inner<R> {
+    scheme: R,
+    roots: RootRegistry,
+    executor: Arc<dyn Executor>,
+    backlog: AtomicUsize,
+    backlog_warnings: AtomicUsize,
+    failed_rounds: AtomicUsize,
+    failed_reclaims: AtomicUsize,
+    first_failure: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 impl<R: Reclaimer> Inner<R> {
     fn run_and_record(&self, round: Round) {
+        let old = IN_ROUND
+            .try_with(|flag| flag.replace(true))
+            .unwrap_or(false);
+        let _restore = RestoreInRound(old);
         match catch_unwind(AssertUnwindSafe(|| self.scheme.run_round(round))) {
             Ok(report) => {
                 self.record_failure(report.panicked, report.first_panic);
@@ -204,49 +210,98 @@ impl<R: Reclaimer> Inner<R> {
     }
 }
 
-impl<R> Clone for Domain<R> {
-    fn clone(&self) -> Self {
-        Domain {
-            inner: self.inner.clone(),
+impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
+    /// Hands `round` to this domain's executor. The executor's contract covers the rest:
+    /// it never blocks, and a round started inside a running round runs after it.
+    fn submit(self: &Arc<Self>, round: Round) {
+        let soft_limit = self.scheme.config().executor_queue_soft_limit;
+        if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > soft_limit {
+            self.backlog_warnings.fetch_add(1, Ordering::Relaxed);
+        }
+        self.executor.execute(Job::new(RoundJob {
+            weak: Arc::downgrade(self),
+            round,
+        }));
+    }
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
+    fn tick(self: Arc<Self>) {
+        if let Some(round) = self.scheme.tick() {
+            self.submit(round);
         }
     }
 }
 
-impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
-    /// Gives a reader a guard from this domain's scheme.
-    ///
-    /// A reader takes one before it reads, and protects through a root with it.
-    pub fn guard(&self) -> R::Guard {
-        self.inner.scheme.guard()
+/// One round of one domain, handed to an executor. Holds the domain weakly: a queued job
+/// never keeps a domain alive.
+struct RoundJob<R> {
+    weak: Weak<Inner<R>>,
+    round: Round,
+}
+
+impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
+    fn run(self: Box<Self>) {
+        let Some(inner) = self.weak.upgrade() else {
+            return; // the domain is gone: its scheme freed everything when it dropped
+        };
+        inner.backlog.fetch_sub(1, Ordering::Relaxed); // backlog = waiting, not started
+        inner.run_and_record(self.round);
     }
 
-    /// Hands an object to this domain's scheme: "I am done with it."
-    ///
-    /// The object is not freed here. The scheme frees it later, when no
-    /// reader can still hold it.
-    ///
-    /// # Safety
-    ///
-    /// The caller promises:
-    ///
-    /// 1. No new reader can get the address of `obj` from any root.
-    /// 2. `obj` is handed to `retire` only once.
-    /// 3. The caller does not use `obj` after this call.
-    pub unsafe fn retire<T: Retirable>(&self, obj: *mut T) {
-        #[cfg(debug_assertions)]
-        assert!(
-            !self.inner.roots.any_root_holds(obj.cast()),
-            "retire: a root still holds this object (Rule 1 is broken)"
-        );
-        // SAFETY: `Reclaimer::retire` asks for the same three promises that
-        // this function asks of its own caller, and we pass `obj` on unchanged.
-        if let Some(round) = unsafe { self.inner.scheme.retire(obj) } {
-            self.dispatch(round);
+    fn abandon(self: Box<Self>) {
+        let Some(inner) = self.weak.upgrade() else {
+            return;
+        };
+        inner.backlog.fetch_sub(1, Ordering::Relaxed);
+        inner.scheme.abandon_round(self.round);
+    }
+}
+
+thread_local! {
+    static IN_ROUND: Cell<bool>= Cell::new(false);
+}
+
+fn in_round() -> bool {
+    IN_ROUND.try_with(|r| r.get()).unwrap_or(false)
+}
+
+struct RestoreInRound(bool);
+
+impl Drop for RestoreInRound {
+    fn drop(&mut self) {
+        let _ = IN_ROUND.try_with(|in_r| in_r.set(self.0));
+    }
+}
+
+const PARK_DURATION: Duration = Duration::from_millis(1);
+
+struct Completion {
+    done: AtomicBool,
+    waiter: Thread,
+}
+
+impl Completion {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            waiter: thread::current(),
         }
     }
 
-    fn dispatch(&self, round: Round) {
-        self.inner.submit(round);
+    fn complete(&self) {
+        self.done.store(true, Ordering::Relaxed);
+        self.waiter.unpark();
+    }
+
+    fn wait(&self) {
+        loop {
+            if self.done.load(Ordering::Relaxed) {
+                break;
+            }
+
+            thread::park_timeout(PARK_DURATION);
+        }
     }
 }
 
@@ -787,11 +842,15 @@ mod tests {
         // objects — a tick frees objects whether or not anything still holds the domain.
         let a_inner = Arc::downgrade(&a.inner);
         drop(a);
-        wait_until("`a` really freed when dropped", || a_inner.upgrade().is_none());
+        wait_until("`a` really freed when dropped", || {
+            a_inner.upgrade().is_none()
+        });
 
         // `b` is still ticked, without `a`.
         retire_one(&b, &drops_b);
-        wait_until("`b` still ticked after `a` is gone", || drops_b.load(Relaxed) == 2);
+        wait_until("`b` still ticked after `a` is gone", || {
+            drops_b.load(Relaxed) == 2
+        });
     }
 
     /// An executor that is stuck: it keeps every job it is given and runs none.
@@ -832,7 +891,11 @@ mod tests {
         // 11 rounds sent, none run.
         assert_eq!(executor.held.lock().unwrap().len(), 11);
         assert_eq!(domain.inner.backlog.load(Relaxed), 11);
-        assert_eq!(domain.inner.backlog_warnings.load(Relaxed), 1, "warned at the 11th only");
+        assert_eq!(
+            domain.inner.backlog_warnings.load(Relaxed),
+            1,
+            "warned at the 11th only"
+        );
         assert_eq!(domain.inner.scheme.rounds_in_progress(), 11);
         assert_eq!(drops.load(Relaxed), 0);
 
@@ -840,7 +903,11 @@ mod tests {
         let held = std::mem::take(&mut *executor.held.lock().unwrap());
         drop(held);
 
-        assert_eq!(domain.inner.backlog.load(Relaxed), 0, "an abandoned job left backlog");
+        assert_eq!(
+            domain.inner.backlog.load(Relaxed),
+            0,
+            "an abandoned job left backlog"
+        );
         assert_eq!(
             domain.inner.scheme.rounds_in_progress(),
             0,
@@ -852,5 +919,56 @@ mod tests {
         let round = domain.inner.scheme.take_round_now().unwrap();
         let _ = domain.inner.scheme.run_round(round);
         assert_eq!(drops.load(Relaxed), 220);
+    }
+
+    /// `complete()` before `wait()`: the waiter must not sleep at all — `done` is already set.
+    #[test]
+    fn a_completion_set_before_wait_returns_at_once() {
+        let completion = Completion::new();
+        completion.complete();
+
+        let start = std::time::Instant::now();
+        completion.wait();
+
+        if !cfg!(miri) {
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "wait() slept although complete() had already run"
+            );
+        }
+    }
+
+    /// Another thread finishes 20 ms later: `wait()` must not return before `complete()`, and
+    /// what that thread wrote before `complete()` is there after `wait()` returns. (That second
+    /// check is only a smoke test: whether the write is *guaranteed* visible is an ordering
+    /// question, which step 7's loom model answers.)
+    ///
+    /// Negative control (run 2026-12-12): `wait()` returning at once → "wait() returned before
+    /// complete()".
+    #[test]
+    fn wait_returns_after_another_thread_completes() {
+        let completion = Arc::new(Completion::new()); // the waiter is this (the test) thread
+        let written = Arc::new(AtomicUsize::new(0));
+
+        let finisher = {
+            let (completion, written) = (completion.clone(), written.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                written.store(42, Relaxed);
+                completion.complete();
+            })
+        };
+
+        let start = std::time::Instant::now();
+        completion.wait();
+
+        if !cfg!(miri) {
+            assert!(
+                start.elapsed() >= Duration::from_millis(20),
+                "wait() returned before complete()"
+            );
+        }
+        assert_eq!(written.load(Relaxed), 42, "the write before complete() is not visible");
+        finisher.join().unwrap();
     }
 }
