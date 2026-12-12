@@ -15,6 +15,7 @@ change is one line here, newest first.
 
 | Date | What changed | Where | Who decided |
 |---|---|---|---|
+| 2026-12-11 | **B6 `cleanup()`, bounded design** (learner + teacher, after comparing folly / haphazard / crossbeam-epoch / liburcu sources — journal 46): promise = every object retired before the call freed (except reader-protected, for C5), bounded wait; a domain runs one round at a time (`round_lock`; ordinary rounds `try_lock` and step aside when busy or while `cleanup_waiting`), so `cleanup` watches only its own round via a `Completion` (learner's idea); `IN_ROUND` flag in `run_and_record`; already panicking → payload put back; executor contract point 3 tightened (drop jobs only at shutdown). `owned_rounds` stays `Relaxed` (no longer cleanup's signal). Rejected: wait for zero rounds in progress (folly; unbounded under load), a registry of in-flight rounds (more machinery; first version had a snapshot-too-early hole), submit-and-return (no completion point). Known cost: inline colliding rounds can stretch a wait to ~2× `max_round_interval` (documented on `Domain::new`) | §7, §9, B6, tests | learner |
 | 2026-12-11 | **`ReclaimConfig`** (`config.rs`, learner, names reviewed three times): every setting in one place — `local_count_batch_size` (20), `round_threshold` (1000), `max_round_interval` (2 s), `offload_check_interval` (1 s), `retired_objects_soft_limit` (100,000), `executor_queue_soft_limit` (10); `ReclaimConfig::DEFAULT` + `Default`. The scheme keeps it; `Reclaimer::config()` lets the domain read its own two. Removed: `BATCH`, `THRESHOLD_FLOOR`, `PERIOD_NS`, `TOO_LARGE`, the literals 10 and 1 s. The trigger no longer clamps the threshold (the floor test became `the_threshold_is_used_as_given`); `Trigger::new(&config)`; `ThreadPile::push(obj, batch)`, `since_flushed` → `local_count`; `FreeAll::new(config)`. Tests: period-0-as-threshold tricks replaced by `a_round_every(20)` (count rounds, no clock); `no_time_rounds()`; time stays only where time is the point | §4, §5, §6, §7, §10, tests | learner |
 | 2026-12-11 | §5 `Reclaimer::run_round` contract: a round examines every retired object on every thread's pile and the orphan; it may keep back protected objects but never leaves a pile unexamined. Was true only because `FreeAll` happens to do it; the deadline (tick, `cleanup`) depends on it, so C5–C7 are built against it. Doc comment added to the trait | §5 | learner |
 | 2026-12-10 | Rename confirmed and applied in the code: `Job` (what an executor receives) / `JobBody` (the crate-private trait inside it; `Job`'s field is `body`). Rejected: `Task` — in Rust it means an async, polled task (`tokio::task`, `std::task`); ours runs once to completion, which thread pools call a job | §9 | learner |
@@ -63,7 +64,7 @@ change is one line here, newest first.
 | B3 ✅ | nested rounds: `ChainNode` + a type that retires a `Boom` into another domain (no `dispatch` change: `run_or_defer` already queues a round started inside a round) | 20 chains × 500 (a multiple of BATCH; period 0) → all 10,000 freed, max `reclaim` depth 1; X's round starts Y's, Y's panics → charged to Y | 0.75 h |
 | B4 ✅ | executor contract: `InlineExecutor` replaces `flatten.rs`; `Job`/`JobBody` (renamed); `executor` no longer `Option`; `dispatch` = backlog + `execute`; `RoundJob`; `IN_ROUND` flag moves into `run_and_record` | inline tests (B2, B3) still green, B3 control = `InlineExecutor` without its queue → depth 500; offload frees on another thread; a counting executor sees every round once; a holding executor → `backlog_warnings == 1` at the 11th, dropped jobs abandon (count restored, `rounds_in_progress == 0`) | 2 h |
 | B5 ✅ | `impl Tick for Inner` | slow retirer freed within period + poll; two domains share one executor | 1 h |
-| B6 | `cleanup()` | loom `owned_rounds` Release/Acquire; stored panic re-raised; inside a round → panics | 2 h |
+| B6 | `cleanup()`, bounded: `IN_ROUND`; one round at a time (`round_lock`, `try_lock` + step aside, `cleanup_waiting`); `Completion` on cleanup's round; panicking → payload put back; contract point 3 tightened | quiet retirer freed (inline + offload); waits for the round already running; one round at a time; re-raise; inside a round → clear panic; during unwinding → no abort; loom on `Completion` | 3–4 h |
 | B7 | teardown, `global()`, too-large warning, journal | Miri no leaks; same `global()` twice | 2 h |
 
 ≈ 8 h (A) + ≈ 9 h (B), ≈ 16 h left. The test table below still lists tests by the old
@@ -239,7 +240,17 @@ struct Inner<R> {
     failed_rounds: AtomicUsize,                          // ✅ D2: rounds with ≥ 1 panic
     failed_reclaims: AtomicUsize,                        // ✅ reclaims that panicked
     first_failure: Mutex<Option<Box<dyn Any + Send>>>,   // ✅ cleanup re-raises it
+    round_lock: Mutex<()>,                               // B6: one round at a time (guards no data)
+    cleanup_waiting: AtomicUsize,                        // B6: > 0 → ordinary rounds step aside
 }
+
+/// B6: "has this round finished?" — set once by the job after its round ran or was abandoned.
+struct Completion { done: AtomicBool, waiter: Thread }
+//   complete(): done.store(true, Release); waiter.unpark()
+//   wait():     while !done.load(Acquire) { thread::park_timeout(1 ms) }   (a missed unpark costs 1 ms)
+
+/// B6: what a job carries.
+enum RoundKind { Ordinary, Cleanup(Arc<Completion>) }
 
 // Item 6 — precondition of teardown (C5 requirement, nothing to do in C4): a scheme's guard
 // must hold an Arc that keeps the scheme alive. FreeAll's and Leak's guards protect nothing.
@@ -262,23 +273,39 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
         // self.inner.executor.execute(Job::new(RoundJob { weak: Arc::downgrade(&self.inner), round }))
     }
 
-    /// L34: returns when everything retired before the call is freed.
+    /// L34, bounded design (2026-12-11): returns when every object retired before the call
+    /// is freed, except objects a reader still protects (none with FreeAll; C5: they wait
+    /// for their reader). The wait is bounded — at most the round running now plus its own —
+    /// however busy other threads are. Then re-raises the first `reclaim` panic.
     pub fn cleanup(&self) {
-        // assert!(!in_round(), "`cleanup` called inside a round …")   — would wait for itself
-        // if let Some(r) = scheme.take_round_now() { dispatch(r) }    — always Some (item 3)
-        // while scheme.rounds_in_progress() > 0 { backoff }            — Acquire; pairs with end_round
-        // if let Some(p) = first_failure.take() { resume_unwind(p) }
+        // 1. assert!(!IN_ROUND, "`cleanup` called inside a round: it would wait for itself")
+        // 2. cleanup_waiting += 1                                     (ordinary rounds step aside)
+        // 3. if let Some(r) = scheme.take_round_now() {                (Leak: None)
+        //        let c = Completion for this thread;
+        //        submit(r, RoundKind::Cleanup(c.clone()));            through the domain's executor
+        //        c.wait();                                            Acquire, pairs with complete()
+        //    }
+        //    (nothing else to wait for: one round at a time → every earlier round is done)
+        // 4. cleanup_waiting -= 1
+        // 5. if let Some(p) = first_failure.take() {
+        //        if thread::panicking() { put p back }               (re-raising now would abort)
+        //        else { resume_unwind(p) }
+        //    }
     }
 }
 
 /// The domain's job: one owned round, handed to an executor.
-struct RoundJob<R> { weak: Weak<Inner<R>>, round: Round }
+struct RoundJob<R> { weak: Weak<Inner<R>>, round: Round, kind: RoundKind }
 impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
-    fn run(self: Box<Self>) {     // let Some(inner) = weak.upgrade() else { return };  dead domain
-                                  // backlog -= 1;  inner.run_and_record(round)
+    fn run(self: Box<Self>) {
+        // upgrade (dead domain → complete() if Cleanup; return);  backlog -= 1
+        // Ordinary: cleanup_waiting > 0           → abandon_round; return   (step aside)
+        //           round_lock.try_lock(): busy   → abandon_round; return   (another round runs)
+        //                                  ok / poisoned → into_inner → run_and_record
+        // Cleanup(c): round_lock.lock() (poisoned → into_inner) → run_and_record → unlock → c.complete()
     }
-    fn abandon(self: Box<Self>) { // let Some(inner) = weak.upgrade() else { return };
-                                  // backlog -= 1;  inner.scheme.abandon_round(round)
+    fn abandon(self: Box<Self>) { // only at executor shutdown (contract point 3)
+        // upgrade;  backlog -= 1;  abandon_round;  complete() if Cleanup — cleanup never hangs on it
     }
 }
 // (the upgraded Arc may be the last: Inner can drop on the executor thread)
@@ -343,7 +370,9 @@ round's own nested rounds queue behind it. Each executor adds at most one level.
 /// 1. never wait in `execute` for other jobs: queue the job, or run it right away;
 /// 2. accept `execute` from inside a job it is running: that job runs after the current
 ///    one, never nested inside it;
-/// 3. run each job at most once; a job dropped without running is abandoned (by its Drop);
+/// 3. while any domain holds it, run every job it accepts, exactly once; drop a job without
+///    running it (it is then abandoned, by its Drop) only when the executor shuts down
+///    (tightened 2026-12-11 for `cleanup`);
 /// 4. hold ticks only as `Weak`, call `tick` from time to time (or never), drop dead ones.
 /// A job never panics (the domain catches and records everything inside it), so an
 /// executor needs no `catch_unwind`.
@@ -465,7 +494,10 @@ over is `next`. `in_used`: `Relaxed` on both sides — everything the next owner
 | L34 | `cleanup()` called inside a round → panics with a clear message | std | no assert → deadlock (test times out) (item 4) |
 | L33 | an `OffloadedRound` dropped unrun → count restored, `rounds_in_progress` 0 | std | empty `Drop` → `cleanup` never returns (test times out) |
 | L33 | drop the domain → the executor thread exits (joined) | std | executor holds an `Arc` → never exits |
-| L34 | a round running on T2 while main waits for `rounds_in_progress() == 0` → all drops seen after it. Modelled on `FreeAll` + `Trigger`, NOT `Domain` (loom can't see std `Arc` ordering; A5 test 7) | loom | `owned_rounds` Relaxed / no wait → red |
+| L34 | loom: T2 writes a witness then `complete()`; main `wait()`s then reads it (the `Completion` handoff, outside `Domain`: loom can't see std `Arc`) | loom | `Relaxed` on either side → causality violation |
+| L34 | `cleanup` waits for the round already running: B's round blocks in a `reclaim`; `cleanup` from another thread does not return until B is released; then everything is freed | std | cleanup's round without the lock → returns while B is blocked |
+| L34 | one round at a time: while A's round blocks, B's round steps aside (count given back, B's objects stay); after A, the next round frees them | std | no `try_lock` → B frees during A's round |
+| L34 | `cleanup` in a `Drop` during unwinding → no abort; payload kept; next `cleanup` re-raises it | std | no `panicking()` check → process abort |
 | L34 | an offloaded round panics → `cleanup()` re-raises it; `failed_rounds() == 1` | std | — |
 | L35 | domain dropped with objects on the piles → all dropped; Miri no leaks | std + Miri | empty `Drop` → Miri `memory leaked` |
 | L35 | `Domain::<Leak>::global()` twice → same address | std | — |

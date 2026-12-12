@@ -1391,3 +1391,42 @@ newer bags), but never leaves a pile unexamined. C5–C7 are built against it.
 **Why it matters for the blog** — "who frees" and "who pushes" are different questions.
 Pushing is per thread (my pile, no contention); taking is for everyone (a round empties
 every pile, usually on a thread that retired none of it).
+
+## 46. `cleanup()`: which wait, checked against folly, liburcu, crossbeam, haphazard (2026-12-11)
+
+**The question** — `cleanup()` must return only when everything retired before the call is
+freed (except what a reader still protects). The learner first proposed "just submit and
+return", then "watch only my own round"; the teacher first proposed waiting for zero rounds
+in progress, then a registry of in-flight rounds (with a snapshot taken too early — a round
+started after the call can take objects retired before it), then agreed "over-engineered",
+then reversed when asked for real use cases. **Use cases that run under load** decided it:
+unregistering code before unloading it (Linux's `synchronize_rcu`/`rcu_barrier` run under
+full load), releasing an outside resource at a definite point while traffic continues
+(swapping an mmap'd index, deregistering RDMA/GPU memory), forcing reclamation under memory
+pressure. A wait that is only reliable when the system is quiet is not enough for those.
+
+**What the libraries do (sources read 2026-12-11):**
+- **folly** `HazptrDomain.h`: `cleanup()` = `inc_num_bulk_reclaims(); do_reclamation(0);
+  wait_for_zero_bulk_reclaims();` — the last spins with `yield` while *any* bulk reclaim is
+  in progress, including ones started after the call; bulk reclaims run concurrently; and
+  `do_reclamation` itself loops while the count threshold is reached. Not bounded under load.
+  Public doc: "Reclaims all reclaimable objects retired to the domain."
+- **haphazard** (`domain.rs`): the same `cleanup()` as folly, but `#[doc(hidden)]`, "Only used
+  for tests"; the public API is `eager_reclaim()` — reclaim what it can now, no waiting.
+- **crossbeam-epoch**: no such operation. `Guard::flush()` moves deferred functions to the
+  global cache "so that any thread has a chance of taking the function and executing it";
+  nothing waits for them.
+- **liburcu** `urcu-call-rcu-impl.h`: `rcu_barrier()` enqueues one marker callback on every
+  call_rcu worker's queue (a wait-free FIFO per worker), counts them, and waits on a futex
+  until the count reaches 0 — a marker running means every callback queued before it on that
+  worker has run. Bounded under load, and reclamation stays parallel across workers. It also
+  refuses to run inside a read-side critical section (our `IN_ROUND` assert, same idea).
+
+**Decided (the learner: "my version is better… we built it together")** — our guarantee matches `rcu_barrier`'s: bounded, exactly the work before the
+call. Our mechanism differs: a domain runs **one round at a time** (a round lock; ordinary
+rounds `try_lock` and step aside, also while a cleanup waits), so `cleanup` watches only its
+own round (the learner's idea) — when it finishes, every earlier round has. liburcu needs no
+lock because its queues are FIFO per worker; our rounds are not per-queue work (every round
+examines every pile), so two rounds of one domain racing on `take_all` lose almost nothing by
+being serialized. Offload mode already is `rcu_barrier`: `ThreadExecutor` runs jobs in order,
+and `cleanup`'s job is the marker.

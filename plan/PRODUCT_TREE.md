@@ -132,10 +132,14 @@ Every step ends at a concrete, **measurable wall**. That wall is the reason the 
 | v0.5 | `kv-paged` (PagedAttention block table on `bufpool`) + `serve-sched` (continuous batching, preemption) — **this is §10's `inference-engine` v0.5** | Batched, but identical prompt prefixes are recomputed for every request |
 | v1 | `prefix-cache` (radix tree over token prefixes, on `radix`) + `kv-tier` (GPU → RAM → SSD → remote) + `gpu-backend` | One node is the ceiling; the cache dies with the process |
 | v1.5 | `kv-transfer` (prefill/decode disaggregation, on `transport-rdma`) + `route-kv-aware` (cache-aware routing across nodes) | — |
+| v1.2 *(added 2026-12-12, §16)* | The result gate: one result beats vLLM or SGLang on a public, reproducible benchmark; the idea offered upstream (vLLM, SGLang, LMCache); the write-up published | — |
 
 > **P6 is built in two sittings, like P4.** v0–v0.5 is the §10 artifact and stays governed by §10's
 > gates and conflict rule. v1–v1.5 wait for `radix`, `cache-tiered`, `blockio-direct` and
 > `transport-rdma`, so they run **after P5**.
+>
+> **2026-12-12:** §16 adds the serving front end, the result gate (v1.2), the product rungs and the
+> machine-tuning checklist. Nothing above changes.
 
 ### P7 — `trust-kernel` *(added 2026-11-27)*
 
@@ -234,10 +238,12 @@ Legend: **✍️ hand-written** · **📦 borrowed crate** · **🧪 scaffold, l
 The diagram above is the committed tree as of 2026-10. The 2026-11-16 diff against the research map
 adds the crates below; each is listed at the layer it joins rather than redrawn into the art. Full
 table with techniques, reference products and hours: §11.
+(2026-12-12: `serve-api` added to P6, §16.)
 
 ```
 P6 llm-serve ✍️          tensor-core · tokenizer-bpe · kv-paged · serve-sched · prefix-cache ·
-                         kv-tier · kv-transfer · route-kv-aware · gpu-backend · cluster-sched
+                         kv-tier · kv-transfer · route-kv-aware · gpu-backend · cluster-sched ·
+                         serve-api                                          (added 2026-12-12, §16)
 P7 trust-kernel ✍️       policy-engine · threshold-sign (📦 frost) · governance · egress-gate ·
                          ingress-gate · watcher · attest (📦) · akechi      (added 2026-11-27, §12)
 P5 perp-dex-core         + merkle-jmt ✍️ · consensus-dag ✍️ · replication-chain ✍️
@@ -303,7 +309,7 @@ the reason the storage engine comes before the venue, and not the other way roun
 | `loom`, `criterion`, `proptest` | everywhere | Test / bench tooling |
 | `rayon` | P1 v2 (temporary) | Replaced by the hand-written `runtime-thread-per-core` once P4 lands |
 | `hdrhistogram` | P4 (temporary) | Could be written later — log-linear bucketing is a real data structure, but it is not on the critical path |
-| `tokio` | P3 (temporary) | Async runtime for the node; P4/P5 use the hand-written runtime |
+| `tokio` | P3 (temporary) | Async runtime for the node; P4/P5 use the hand-written runtime. **2026-12-12:** also `feed-handler` v0's live exchange client (§17); P4's book and the v1.5 kernel-bypass path stay on the hand-written runtime |
 | `jsonrpsee`, `jwt` | P3 Engine API | Transport plumbing |
 | `stateright` | P5 model checking | A verification tool, not a system |
 | `alloy-*` | tests only | Used as a **differential oracle** in tests, never linked into the hot path |
@@ -405,6 +411,10 @@ bug in the plan.
 | Continuous batching, preemption, tenant fairness, chunked prefill | `serve-sched` (on `backpressure`, runtime) → P6 v0.5 | §10 |
 | Prefix reuse via a radix tree over tokens, ref-counted LRU | `prefix-cache` (on `radix`) → P6 v1 | NEW — 2026-11 map |
 | KV-cache tiering GPU → RAM → SSD → remote, KV compression and streaming | `kv-tier` (on `cache-tiered`, `blockio-direct`) → P6 v1 | NEW — 2026-11 map |
+| OpenAI-compatible endpoint, token streaming, incremental detokenize, sampling | `serve-api` → P6 v0.5 | NEW — 2026-12 |
+| FlashAttention tiling, three revisions (FA1 → FA2 → FA3), each measured | `gpu-backend` → P6 v1 | NEW — 2026-12 |
+| Machine tuning (`isolcpus`, `nohz_full`, CPU/IRQ affinity, TLB and page faults) and eBPF tracing | `latency-lab` → P4 v1.5, every bar-(c) bench | NEW — 2026-12 |
+| Live exchange connectivity: WebSocket client, reconnect, heartbeats, sequence-gap recovery, snapshot + deltas into the book, feed-to-book p50/p99 on real traffic | `feed-handler` v0 (Tokio) → P4, right after v0.5 | NEW — 2026-12 (§17) |
 | Zero-copy multi-NIC KV transfer, prefill / decode disaggregation | `kv-transfer` (on `transport-rdma`) → P6 v1.5 | NEW — 2026-11 map |
 | Cache-aware request routing with a load cost model | `route-kv-aware` (on `radix`) → P6 v1.5 | NEW — 2026-11 map |
 | Gang scheduling, hierarchical queues, fair share, preemption, bin-packing | `cluster-sched` (on `sim`) | NEW — 2026-11 map |
@@ -474,6 +484,7 @@ Why this order and not another:
   are built against the simulator instead of waiting for it.
 - **P6** follows P4's pattern: v0–v0.5 is §10's `inference-engine` and is scheduled by §10's gates;
   v1–v1.5 run after P5.
+  **2026-12-12:** P6 also carries a result gate (v1.2) and product rungs — §16. Order unchanged.
 - **P7** (§12) runs after P5 v1.5: it is P5's replicated state machine with a different application
   on top. Its order against P6 v1–v1.5 is **open** — decide when P5 v1 lands. Two pieces ride earlier
   rungs: the ledger primitives (P5 v0) and the `akechi` hooks in `sim`.
@@ -481,6 +492,9 @@ Why this order and not another:
   P1 → P2 → P4 v1–v1.5 → **P5 → P3**. Its hours go first to the Turso / Multigres backup track (§13).
   P3's scope and estimate are unchanged; its order against P6 v1–v1.5 and P7 is open. The §8
   milestone table still shows the old order and has not been recomputed.
+- **2026-12-12: interview track (§17).** Targets: Supabase (through Turso and Multigres, §13) and
+  Keyrock. The order above is **kept by choice**; one step is inserted: **`feed-handler` v0 (Tokio,
+  live exchange feed, ~50 h) runs right after P4 v0.5.**
 
 ### The PR track — visibility as a byproduct, not a second job
 
@@ -496,7 +510,7 @@ It comes back, but **thin, and sourced from work already being done**:
   no PR hunting, no scanning issue trackers for good-first-issues.
 - **Quota: 2–3 merged PRs per product root**, not per week. Target repos follow the product:
   P4 → `crossbeam`/`loom` adjacent; P1 → `alloy-trie`, `reth-trie`; P2 → `revm`; P3 → `reth`, `alloy`;
-  P5 → consensus/`stateright` ecosystem.
+  P5 → consensus/`stateright` ecosystem. **2026-12-12:** P6 → vLLM, SGLang, LMCache (§16).
 - **Rule: never grow a PR beyond the mismatch that produced it.** The PR track's job is a credible public
   trail, not a second product.
 - **First visible milestone: P4 v0.5 + its first merged PRs, ~month 3–4** at 30 h/wk. That restores the
@@ -686,6 +700,10 @@ progression, `SimpleEncode`, and the Pin examples. `cargo test --workspace --all
      channel runs the round inline (`plan/reclaim_c4.md`, "Decided outside a lesson"). `reclaim`
      also takes any `Executor` from the application, folly-style, so a channel from `concurrent`
      can still be plugged in from above.
+     **2026-12-12:** "a full channel runs the round inline" no longer holds. The `Executor` contract
+     (`plan/reclaim_c4_sketch.md` §9) forbids waiting in `execute` and forbids running a job nested
+     inside a running job. A bounded channel that is full, called from inside its own job, must queue
+     past its bound instead.
 - Corrections to shipped code, from `notes/folly_gap_analysis.md`: `CachePadded` must use the
   *destructive* interference size (128 on x86 — adjacent line PAIRS interfere under RMW) and expose a
   second *constructive* constant for fields meant to share a line; `Backoff` must budget spin in
@@ -786,7 +804,7 @@ tree in the 2026-10 reorganisation · **§10** = named in Path F, never placed i
 | runtime | `transport-rdma` | new | verbs, RC QPs, memory registration, one-sided ops (soft-RoCE) | rdma-core, Mooncake, 3FS | `kv-transfer`, `replication-chain`, `messaging-aeron` | after P4 v1.5 | 120 |
 | runtime | `blockio-direct` | new | O_DIRECT + registered buffers, NVMe passthrough, polling | SPDK, liburing, TigerBeetle, Monad | `wal`, `lsm-core`, `cache-tiered`, `kv-tier` | P1 v1, with `wal` | 80 |
 | HFT | `wire-sbe` | back | SBE flyweight codec; ITCH / FIX parsers (§0: spec work, write once) | simple-binary-encoding, Aeron | P4, `feed-handler`, `messaging-aeron` | P4 v1 | 40 |
-| HFT | `feed-handler` | new | L3 book from ITCH, A/B arbitration, gap recovery + snapshot | NautilusTrader, hftbacktest, exchange-core | P4 benches, `backtest-sim` | P4 v1.5 | 80 |
+| HFT | `feed-handler` | new | L3 book from ITCH, A/B arbitration, gap recovery + snapshot. **2026-12-12:** a v0 first — a live exchange WebSocket feed on Tokio into P4's book, right after P4 v0.5 (§17, ~50 h, not in this row's 80) | NautilusTrader, hftbacktest, exchange-core | P4 benches, `backtest-sim` | P4 v1.5 | 80 |
 | HFT | `backtest-sim` | new | event-driven replay, queue-position and latency models | hftbacktest, NautilusTrader | P4 as the venue, on `sim` | after P4 v1.5 | 120 |
 | HFT | `query-columnar` | back | time partitioning, out-of-order ingest, morsel parallelism, column compression | QuestDB, DuckDB | P5 analytics, tick store for `backtest-sim` | P5 | 60 |
 | storage | `lsm-core` + `bloom` | ext | WiscKey, compaction scheduling + rate limiter, ribbon filter | RocksDB, Pebble, TigerBeetle | P5 venue store, `kv-range` | P5 v0.5 | 80 |
@@ -808,11 +826,15 @@ tree in the 2026-10 reorganisation · **§10** = named in Path F, never placed i
 | P6 | `serve-sched` | §10 | continuous batching, preemption, tenant fairness, chunked prefill | vLLM, SGLang, TensorRT-LLM, Triton server | on `backpressure`, runtime | P6 v0.5 | 100 |
 | P6 | `prefix-cache` | new | radix tree over token prefixes, ref-counted LRU | SGLang | on `radix`, `bufpool` eviction | P6 v1 | 60 |
 | P6 | `kv-tier` | new | GPU → RAM → SSD → remote tiers; KV compression and streaming | LMCache, Dynamo | on `cache-tiered`, `blockio-direct` | P6 v1 | 100 |
-| P6 | `gpu-backend` | new | CUDA backend over FFI + one fused attention kernel (§10: never port kernels wholesale — one, to understand it) | flash-attention, Triton | P6 | P6 v1 | 150 |
+| P6 | `gpu-backend` | new | CUDA backend over FFI + one fused attention kernel (§10: never port kernels wholesale — one, to understand it). **2026-12-12:** the kernel goes through three revisions, FA1 → FA2 → FA3, +80 h (§16) | flash-attention, Triton | P6 | P6 v1 | 150 |
+| P6 | `serve-api` | new *(2026-12-12, §16)* | OpenAI-compatible endpoint, token streaming, incremental detokenize, sampler | vLLM, SGLang, llama.cpp server | `backpressure`, `serve-sched`, runtime | P6 v0.5 | 40 |
 | P6 | `kv-transfer` | new | zero-copy multi-NIC KV transfer, prefill / decode split | Mooncake, Dynamo | on `transport-rdma` | P6 v1.5 | 80 |
 | P6 | `route-kv-aware` | new | cache-aware router + load cost model | Dynamo, llm-d, AIBrix | on `radix` | P6 v1.5 | 80 |
 | P6 | `cluster-sched` | new | gang scheduling, hierarchical queues, fair share, preemption, bin-packing — in a simulator | KAI Scheduler, Kueue, Volcano, SkyPilot | on `sim` | after P6 | 100 |
 | | | | | | | **Total** | **3770** |
+
+**2026-12-12:** the total is not recomputed. `serve-api` (40 h) and the `gpu-backend` (+80 h) and
+`latency-lab` (+30 h) extensions are counted in §16's hours; `feed-handler` v0 (~50 h) in §17's.
 
 **What P6 reuses from the committed tree** (the §4 matrix has no P6 column; this is it): `concurrent`,
 `time`, `bufpool`, `backpressure`, `runtime-thread-per-core`, `latency-lab`, plus the extension crates
@@ -984,6 +1006,8 @@ differential runs against SQLite.
 - **Gate C (200 h), strong.** The planned application point.
 
 **Decided 2026-12-08: start 2026-12-09, steady pace, no sprint.**
+**Re-confirmed 2026-12-12** for the interview track (§17): Turso stays at 6 h/wk with no boost, and
+Multigres still starts after Gate A.
 
 | | Hours/week | Covers |
 |---|---:|---|
@@ -1312,3 +1336,170 @@ No hours are added to §8. These ride P5 v1 (VSR + VOPR) and P7; the port itself
   change, an integration test, and an RFC issue first for anything beyond a minor fix.
 - **Avoid** gateway compatibility and parser fixes; several outside PRs already wait on the same issues.
 - **M0 (reading Go) is unchanged**, and still starts after Turso Gate A.
+
+---
+
+## 16. P6 direction: engine → result → product (added 2026-12-12)
+
+> Nothing is removed. §2's P6 ladder, §10's gates and §11's crates all stand. This section records
+> the decision of 2026-12-12 and adds only what those sections did not have.
+
+**Decision.** The long-run use of P6 is a product (founder horizon ~2033), so the aim is to be able to
+build the whole inference serving stack alone. The edge is the **system around the kernel** — memory,
+scheduling, tail latency — not kernel math. FlashAttention is the model for the kind of result to aim
+at: the same attention, rearranged to respect the memory hierarchy. That is `bufpool` thinking applied
+to a GPU.
+
+**Out of scope, on purpose:** training (autograd, tensor compiler, distributed training). §10's
+language rule stands. A training root would be about the size of P5; it is not scheduled.
+
+### Where the depth goes
+
+The P6 hours in §11 are unchanged. This is the priority order when hours slip:
+
+| Priority | Crates | Why |
+|---|---|---|
+| Protect | `kv-paged`, `prefix-cache`, `kv-tier`, `serve-sched` | The edge. Storage-engine and matching-engine skills transfer directly; this is where a new result can come from |
+| Build once, cap it | `tensor-core`, `tokenizer-bpe`, `gpu-backend` | Needed to own the whole path and to measure honestly. Not where the result will come from |
+| Keep thin | `serve-api` (new, below) | Plumbing on `backpressure` |
+| Last | `kv-transfer`, `route-kv-aware`, `cluster-sched` | Multi-node; only after the single-node result |
+
+### Additions
+
+| Crate / item | Status | Adds | Learn from | Built on | Rung | h |
+|---|---|---|---|---|---|---:|
+| `serve-api` | new | OpenAI-compatible HTTP endpoint, token streaming, incremental detokenize, sampler (temperature, top-p, constrained output) | vLLM, SGLang, llama.cpp server | `backpressure`, `serve-sched`, runtime | P6 v0.5 | 40 |
+| `gpu-backend` | ext | The one fused attention kernel is taken through three revisions, following the FlashAttention 1 → 2 → 3 papers; each revision ends with a measured comparison against the reference. Still one kernel — §11's "left out" line stands | flash-attention; CS336 A2 is the Python-side drill | P6 | P6 v1 | +80 |
+| `latency-lab` | ext | Machine tuning as a written checklist: `isolcpus` / `nohz_full`, CPU and IRQ affinity, TLB and page-fault accounting, off-CPU and scheduler-latency tracing with eBPF, flamegraphs | Brendan Gregg's methods, DPDK tuning guides | every bar-(c) bench | P4 v1.5 | +30 |
+| P6 result gate | new | See below | — | all of P6 v1 | P6 v1.2 | 60 |
+| | | | | | **Scheduled total** | **≈210** |
+
+**OS-kernel knowledge already has owners** — this is the check that nothing is missing, not new work:
+hugepages and NUMA → `bufpool`; io_uring → `runtime-thread-per-core`; O_DIRECT and NVMe →
+`blockio-direct`; XDP / eBPF steering → `marketdata-kernelbypass`; `perf`, rdtsc, coordinated omission
+→ `latency-lab`. The `latency-lab` row above fills the one gap: tuning and tracing the machine itself.
+
+### The public form of "measured, not asserted"
+
+§0 rule 4 and the step ritual (§6) already require measurement. One addition, at **product** level,
+not step level: when a product root reaches v1, it publishes
+
+1. a benchmark anyone can rerun,
+2. flamegraphs, and
+3. a written bottleneck analysis — where the time went, and why.
+
+This goes on the newsletter. Finding the bottleneck is the skill; the post is the proof.
+
+### P6 v1.2 — the result gate
+
+P6 v1 means the engine works. P6 is not **done** until:
+
+- one result beats vLLM or SGLang on a public, reproducible benchmark, in one narrow niche; and
+- the idea is offered upstream — the PR track (§7) gets P6 targets: **vLLM, SGLang, LMCache**, same
+  quota of 2–3 merged PRs; and
+- the write-up is published.
+
+**Niche, in order of preference:**
+
+1. **KV cache as a storage-engine problem** — tiering, eviction, prefix sharing (`kv-tier`,
+   `prefix-cache`, on `cache-tiered`).
+2. **p99 time-to-first-token under multi-tenant load** — admission, preemption, fairness
+   (`serve-sched`). The matching-engine habit of optimising the tail, where most serving work
+   optimises throughput.
+
+**Before opening P6 v1:** re-survey vLLM, SGLang, LMCache and Dynamo. The 2026-11 map will be stale. If
+niche 1 is taken, go to niche 2.
+
+### Product rungs — backlog after P6 v1.2
+
+Not scheduled; drawn from when a product idea exists. Hours are guesses.
+
+| Rung | What | Reuses | h |
+|---|---|---|---:|
+| p1 | Tenant isolation: per-tenant limits, no cache leakage across tenants | `serve-sched`, `kv-paged`, `prefix-cache` | 60 |
+| p2 | Metering and billing: tokens and GPU-seconds per tenant, exact | `ledger-deterministic`; the quote-to-cash background | 60 |
+| p3 | Reliability: zero-downtime deploy, monitoring, failover | P5 cluster assembly, `watcher` pattern | 80 |
+| p4 | GPU economics: utilisation, autoscaling, **cost per token as a tracked benchmark** | `cluster-sched`, rented GPUs | 40 |
+| p5 | Security: protect weights and prompts | P7 `attest`, `egress-gate` | 40 |
+| | | **Backlog total** | **≈280** |
+
+Beside the plan, keep a running list of customer problems seen first-hand (payments integration, the
+trust kernel). The engine is a tool; a company is built on the problem list.
+
+### Hours
+
+≈210 h scheduled and ≈280 h backlog. **Not added to §8**; same softness as §11.
+
+### Open decisions
+
+1. GPU hardware: rented by the hour, or a local card.
+2. The open-weights model that all P6 benchmarks standardise on.
+3. Whether a training root is ever added.
+
+---
+
+## 17. Interview track: Supabase and Keyrock (added 2026-12-12)
+
+**Goal.** Be able to interview at **Supabase** and **Keyrock** as early as the plan allows, without
+changing §7's order (kept by choice on 2026-12-12) and with P4 v0.5 still the first public
+deliverable. One step is added: `feed-handler` v0 right after P4 v0.5. Everything else is already in
+the plan; this section says which existing work each interview leans on.
+
+### Supabase: through Turso and Multigres
+
+Turso (now part of Supabase) and Multigres (Supabase's own Postgres HA / sharding project) **are**
+the Supabase path; the route is §13, with the lanes and candidates in §14 and §15.
+
+| What they look for | Evidence in this plan | Where |
+|---|---|---|
+| Merged work in their own code | Turso Gate A (first merges: Rust bindings or storage/I/O, #12713, #12738, #12951), then Gate B (storage/I/O fixes, durability theme #12940 / #12939 / #12651) | §13 T2–T4, §14 |
+| One piece that carries your name | WAL replay with checksums (#2533), or simulator work (#2662, #4240) | §13 T5, §14 |
+| Postgres compatibility (the role Turso names) | one small missing function, only after a record elsewhere | §14 "A caution on Postgres" |
+| Consensus / HA depth | failover-bug reproductions with a failing end-to-end test (#1728, #1734, …); the consensus-core port to Rust | §13 M3–M5, §15 |
+| Systems judgment in writing | the `reclaim` blog series (design decisions, loom/Miri evidence) | `plan/blog/reclaim` |
+
+**Dates (6 h/wk, as decided):** Gate A ≈ early Mar 2027, **Gate B ≈ late May 2027 (earliest point
+worth applying)**, Gate C ≈ early Aug 2027. Multigres from Gate A at 2 h/wk; it is for learning and
+reports, not merge count.
+
+### Keyrock: the matching engine plus live connectivity
+
+Keyrock is a market maker that trades on 80+ exchanges in Rust. The posting (Rust Engineer —
+Trading Systems, senior) asks for low-latency concurrent Rust, Tokio, exchange connectivity
+(WebSocket / FIX / REST) and market data, and Linux performance work.
+
+| What they look for | Evidence in this plan | Where |
+|---|---|---|
+| Low-latency, allocation-free order handling | **P4 v0.5**: sub-µs, zero-alloc apply loop, published bench | §2, §7 |
+| Exchange connectivity and market data, on Tokio | **`feed-handler` v0** (below) | this section |
+| Concurrency you can prove | SeqLock, MPMC ring, `reclaim`, each with loom / Miri evidence and a blog series | §9, `plan/blog/` |
+| Linux latency work | `latency-lab` basics as P4's benches need them; the full machine-tuning checklist is P4 v1.5 (§16) | §11, §16 |
+
+**`feed-handler` v0 (new step, ~50 h, right after P4 v0.5):**
+
+| Piece | h |
+|---|---:|
+| Tokio + WebSocket client to one real exchange: reconnect, heartbeats, sequence-gap detection and recovery from a snapshot | 20–25 |
+| Feed it into P4's book (snapshot + deltas); check the book against the exchange's own | 10–15 |
+| Measure feed-to-book latency p50 / p99 on real traffic (not loopback); publish one blog post with the numbers | 10 |
+
+Tokio here is a dated exception (§5): Keyrock asks for it, and it is the venue client, not the book.
+The book and the v1.5 kernel-bypass path stay on the hand-written runtime. `feed-handler` v1.5 (L3
+from ITCH, A/B arbitration) is unchanged in §11.
+
+**Not covered by the plan:** production trading operations and AWS. Say so in the interview; do not
+build around it.
+
+**Location.** The posting is open to European time zones only. Ask Keyrock directly whether UTC+7
+works, or watch their Singapore hub for an APAC role. Hours do not fix this; one email does.
+
+**Dates (main line 14 h/wk, §7 order kept):** about 200–240 h of main-line work comes before P4
+(the rest of C4, `reclaim` C5–C11 with benches and the crossbeam steps, then the rest of `concurrent`
++ `time`); P4 v0–v0.5 is 180 h; `feed-handler` v0 is ~50 h. As planned: P4 v0.5 ≈ Jul 2027 and
+**Keyrock-ready ≈ Aug 2027**. With the 1.5–1.75× bias C4 showed (§8), late 2027 to early 2028.
+Re-estimate when `reclaim` closes.
+
+### Order of the two, in one line
+
+Supabase is reachable first (Gate B ≈ late May 2027, on the 6 h/wk track that already runs); Keyrock
+follows the main line (≈ Aug 2027 planned, later with the usual overrun).
