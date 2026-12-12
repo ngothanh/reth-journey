@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::thread;
 use std::thread::Thread;
 use std::time::Duration;
@@ -27,6 +27,11 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
     /// last objects on its pile until the next round of the domain, `cleanup()`, or the
     /// domain is dropped. If you need a deadline that holds even when retires stop, use
     /// [`Domain::with_offload`].
+    ///
+    /// A domain runs one round at a time. Inline, two threads can start a round at the same
+    /// moment; the later one steps aside and gives its count back, so its objects wait for
+    /// the next round — up to about twice `max_round_interval`. Offload mode has one thread
+    /// running rounds, so this never happens there.
     pub fn new(scheme: R) -> Self {
         Self::with(scheme, Arc::new(InlineExecutor))
     }
@@ -53,6 +58,8 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
 
     fn with(scheme: R, executor: Arc<dyn Executor>) -> Self {
         let inner = Arc::new(Inner {
+            round_lock: Mutex::new(()),
+            cleanup_waiting: AtomicUsize::new(0),
             scheme,
             roots: RootRegistry::new(),
             executor,
@@ -99,12 +106,68 @@ impl<R: Reclaimer + Send + Sync + 'static> Domain<R> {
         // SAFETY: `Reclaimer::retire` asks for the same three promises that
         // this function asks of its own caller, and we pass `obj` on unchanged.
         if let Some(round) = unsafe { self.inner.scheme.retire(obj) } {
-            self.dispatch(round);
+            self.dispatch(round, RoundKind::Ordinary);
         }
     }
 
-    fn dispatch(&self, round: Round) {
-        self.inner.submit(round);
+    fn dispatch(&self, round: Round, kind: RoundKind) {
+        self.inner.submit(round, kind);
+    }
+
+    /// Frees every object retired to this domain before this call, then returns.
+    ///
+    /// The exception is an object a reader still protects: it waits for its reader and is
+    /// freed by a later round. (`FreeAll` protects nothing, so there it is everything.)
+    ///
+    /// The wait is bounded: at most the round running right now, plus this call's own round,
+    /// however busy other threads are. Rounds started after this call do not delay it — they
+    /// step aside, and their objects are freed by the next round.
+    ///
+    /// Then, if any `reclaim` panicked since the last `cleanup`, the first of those panics is
+    /// re-raised here, on this thread, with its original payload. If this thread is already
+    /// panicking (a `cleanup` from a `Drop` during unwinding), the payload is kept for the next
+    /// call instead: a second panic during unwinding would abort the process.
+    ///
+    /// Call it before tearing down something a `reclaim` depends on (a pool, an arena, a
+    /// file), at the end of a test, at shutdown, or to release memory now. It is not needed
+    /// when the domain itself is dropped: the last handle frees everything.
+    ///
+    /// # Panics
+    ///
+    /// - If called from inside a round (from a `reclaim`): it would wait for that round, which
+    ///   cannot finish until `cleanup` returns.
+    /// - With the first panic a `reclaim` raised since the last `cleanup` (see above).
+    pub fn cleanup(&self) {
+        if in_round() {
+            panic!(
+                "cleanup called inside a round: it would wait for that round, \
+             which cannot finish until cleanup returns"
+            );
+        }
+        {
+            let _cleaning_up = CleaningUp::new(&self.inner.cleanup_waiting);
+
+            if let Some(round) = self.inner.scheme.take_round_now() {
+                let completion = Arc::new(Completion::new());
+                self.dispatch(round, RoundKind::Cleanup(completion.clone()));
+                completion.wait();
+            }
+        }
+
+        if std::thread::panicking() {
+            return;
+        }
+
+        let payload = self
+            .inner
+            .first_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+
+        if let Some(payload) = payload {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -160,7 +223,24 @@ impl<R> Clone for Domain<R> {
     }
 }
 
+struct CleaningUp<'a>(&'a AtomicUsize);
+
+impl<'a> CleaningUp<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed); // +1 when the guard is made…
+        CleaningUp(counter)
+    }
+}
+
+impl<'a> Drop for CleaningUp<'a> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Inner<R> {
+    round_lock: Mutex<()>,
+    cleanup_waiting: AtomicUsize,
     scheme: R,
     roots: RootRegistry,
     executor: Arc<dyn Executor>,
@@ -213,7 +293,7 @@ impl<R: Reclaimer> Inner<R> {
 impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
     /// Hands `round` to this domain's executor. The executor's contract covers the rest:
     /// it never blocks, and a round started inside a running round runs after it.
-    fn submit(self: &Arc<Self>, round: Round) {
+    fn submit(self: &Arc<Self>, round: Round, kind: RoundKind) {
         let soft_limit = self.scheme.config().executor_queue_soft_limit;
         if self.backlog.fetch_add(1, Ordering::Relaxed) + 1 > soft_limit {
             self.backlog_warnings.fetch_add(1, Ordering::Relaxed);
@@ -221,6 +301,7 @@ impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
         self.executor.execute(Job::new(RoundJob {
             weak: Arc::downgrade(self),
             round,
+            kind,
         }));
     }
 }
@@ -228,9 +309,14 @@ impl<R: Reclaimer + Send + Sync + 'static> Inner<R> {
 impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
     fn tick(self: Arc<Self>) {
         if let Some(round) = self.scheme.tick() {
-            self.submit(round);
+            self.submit(round, RoundKind::Ordinary);
         }
     }
+}
+
+enum RoundKind {
+    Ordinary,
+    Cleanup(Arc<Completion>),
 }
 
 /// One round of one domain, handed to an executor. Holds the domain weakly: a queued job
@@ -238,23 +324,60 @@ impl<R: Reclaimer + Send + Sync + 'static> Tick for Inner<R> {
 struct RoundJob<R> {
     weak: Weak<Inner<R>>,
     round: Round,
+    kind: RoundKind,
 }
 
 impl<R: Reclaimer + Send + Sync + 'static> JobBody for RoundJob<R> {
     fn run(self: Box<Self>) {
-        let Some(inner) = self.weak.upgrade() else {
-            return; // the domain is gone: its scheme freed everything when it dropped
+        // Take the fields out of the job, so `round` and `kind` can each be moved where needed.
+        let RoundJob { weak, round, kind } = *self;
+        let Some(inner) = weak.upgrade() else {
+            if let RoundKind::Cleanup(completion) = kind {
+                completion.complete();
+            }
+            return;
         };
         inner.backlog.fetch_sub(1, Ordering::Relaxed); // backlog = waiting, not started
-        inner.run_and_record(self.round);
+
+        match kind {
+            RoundKind::Ordinary => {
+                if inner.cleanup_waiting.load(Ordering::Relaxed) > 0 {
+                    inner.scheme.abandon_round(round);
+                    return;
+                }
+                let _guard = match inner.round_lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        inner.scheme.abandon_round(round);
+                        return;
+                    }
+                };
+                inner.run_and_record(round);
+            }
+            RoundKind::Cleanup(completion) => {
+                // Waits for the round running now, if any; ordinary rounds that come later
+                // step aside (`cleanup_waiting`), so this one is next.
+                let guard = inner
+                    .round_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                inner.run_and_record(round);
+                drop(guard); // let the next round start before waking the waiter
+                completion.complete();
+            }
+        }
     }
 
     fn abandon(self: Box<Self>) {
-        let Some(inner) = self.weak.upgrade() else {
-            return;
-        };
-        inner.backlog.fetch_sub(1, Ordering::Relaxed);
-        inner.scheme.abandon_round(self.round);
+        let RoundJob { weak, round, kind } = *self;
+        if let Some(inner) = weak.upgrade() {
+            inner.backlog.fetch_sub(1, Ordering::Relaxed);
+            inner.scheme.abandon_round(round);
+        }
+        if let RoundKind::Cleanup(completion) = kind {
+            completion.complete();
+        }
     }
 }
 
@@ -968,7 +1091,345 @@ mod tests {
                 "wait() returned before complete()"
             );
         }
-        assert_eq!(written.load(Relaxed), 42, "the write before complete() is not visible");
+        assert_eq!(
+            written.load(Relaxed),
+            42,
+            "the write before complete() is not visible"
+        );
         finisher.join().unwrap();
+    }
+
+    /// Five retires never reach a count update (20), and there is no time round, so nothing
+    /// would free them: `cleanup()`'s own round does. On an offload domain `cleanup` returns
+    /// only after that round ran on the executor thread, so no waiting is needed.
+    ///
+    /// Negative control (run 2026-12-13): `cleanup` skipping its own round → 0 drops.
+    #[test]
+    fn cleanup_frees_a_quiet_retirers_objects() {
+        for offload in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let scheme = FreeAll::new(no_time_rounds());
+            let domain = if offload {
+                Domain::with_offload(scheme)
+            } else {
+                Domain::new(scheme)
+            };
+
+            for i in 0..5 {
+                let node = Box::into_raw(Node::boxed(i, &drops));
+                // SAFETY: `node` is new, reachable from no root, retired once, not used again.
+                unsafe { domain.retire(node) };
+            }
+            assert_eq!(
+                drops.load(Relaxed),
+                0,
+                "offload={offload}: freed before cleanup"
+            );
+
+            domain.cleanup();
+
+            assert_eq!(
+                drops.load(Relaxed),
+                5,
+                "offload={offload}: cleanup left objects"
+            );
+        }
+    }
+
+    /// A `reclaim` panics in a round on the executor thread. The round goes on; the panic is
+    /// recorded; and `cleanup()` hands it to the caller once, with its original payload. The
+    /// second `cleanup()` has nothing left to re-raise.
+    ///
+    /// Negative control (run 2026-12-13): `cleanup` without `resume_unwind` → "cleanup did not
+    /// re-raise".
+    #[test]
+    fn cleanup_reraises_the_first_reclaim_panic() {
+        let domain = Domain::with_offload(FreeAll::new(a_round_every(20)));
+        let drops = Arc::new(AtomicUsize::new(0));
+        (0..19).for_each(|_| {
+            let node = Node::boxed(1, &drops);
+            unsafe {
+                domain.retire(Box::into_raw(node));
+            }
+        });
+
+        unsafe {
+            domain.retire(Box::into_raw(Boom::boxed(&drops)));
+        }
+        wait_until("all has been reclaimed", || drops.load(Relaxed) == 20);
+        // `record_failure` runs after `free_all` on the executor thread: wait for it too.
+        wait_until("the failure is recorded", || domain.failed_rounds() == 1);
+
+        let result = catch_unwind(AssertUnwindSafe(|| domain.cleanup()));
+        let payload = result.expect_err("cleanup did not re-raise");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
+
+        domain.cleanup();
+    }
+
+    /// An object whose `reclaim` calls `cleanup()` on its own domain — from inside the round.
+    struct CleansUpOnReclaim {
+        link: RetireLink,
+        domain: Domain<FreeAll>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    unsafe impl Retirable for CleansUpOnReclaim {
+        fn retire_link(&self) -> &RetireLink {
+            &self.link
+        }
+        unsafe fn reclaim(ptr: *mut Self) {
+            // SAFETY: `ptr` came from `Box::into_raw` and is freed once, here.
+            let CleansUpOnReclaim { domain, drops, .. } = *unsafe { Box::from_raw(ptr) };
+            drops.fetch_add(1, Relaxed);
+            domain.cleanup(); // inside a round: must panic, not wait for itself
+        }
+    }
+
+    /// `cleanup()` from inside a round would wait for the round it is in. It panics with a
+    /// clear message instead; the round goes on, and the panic is recorded like any other,
+    /// so a `cleanup()` from outside reports it.
+    ///
+    /// Negative control (run 2026-12-13): the `in_round()` check removed → the inner
+    /// `cleanup` waits for its own round: the test hangs (killed by a 20 s timeout).
+    #[test]
+    fn cleanup_inside_a_round_panics_with_a_clear_message() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::new(FreeAll::new(a_round_every(20))); // inline: the round runs here
+
+        for i in 0..19 {
+            let node = Box::into_raw(Node::boxed(i, &drops));
+            // SAFETY: `node` is new, reachable from no root, retired once, not used again.
+            unsafe { domain.retire(node) };
+        }
+        let object = Box::into_raw(Box::new(CleansUpOnReclaim {
+            link: RetireLink::new(),
+            domain: domain.clone(),
+            drops: drops.clone(),
+        }));
+        // SAFETY: `object` is new, reachable from no root, retired once, not used again.
+        unsafe { domain.retire(object) }; // the 20th: the round runs, and its reclaim calls cleanup
+
+        assert_eq!(drops.load(Relaxed), 20, "the inner panic stopped the round");
+        assert_eq!(domain.failed_rounds(), 1);
+
+        let payload = catch_unwind(AssertUnwindSafe(|| domain.cleanup()))
+            .expect_err("the outer cleanup did not re-raise the inner panic");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .expect("the payload is not a message");
+        assert!(message.contains("inside a round"), "unexpected message: {message}");
+    }
+
+    /// Calls `cleanup()` from its `Drop`, like a structure tearing down the pool its
+    /// `reclaim`s return nodes to.
+    struct CleansUpOnDrop(Domain<FreeAll>);
+
+    impl Drop for CleansUpOnDrop {
+        fn drop(&mut self) {
+            self.0.cleanup();
+        }
+    }
+
+    /// A `Drop` that calls `cleanup()` runs during the unwinding of some other panic, with a
+    /// `reclaim` panic recorded. Re-raising there would be a panic during a panic — the
+    /// process would abort. `cleanup` sees `thread::panicking()`, keeps the payload, and the
+    /// outer panic comes through; the next `cleanup` re-raises the kept one.
+    ///
+    /// Run this test alone: its negative control aborts the whole test binary.
+    /// Negative control (run 2026-12-13): the `panicking()` check removed → abort,
+    /// "panic in a destructor during cleanup".
+    #[test]
+    fn cleanup_during_unwinding_keeps_the_payload_instead_of_aborting() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::new(FreeAll::new(a_round_every(20)));
+
+        for i in 0..19 {
+            let node = Box::into_raw(Node::boxed(i, &drops));
+            // SAFETY: `node` is new, reachable from no root, retired once, not used again.
+            unsafe { domain.retire(node) };
+        }
+        // SAFETY: `boom` is new, reachable from no root, retired once, not used again.
+        unsafe { domain.retire(Box::into_raw(Boom::boxed(&drops))) }; // the round runs: "boom" recorded
+        assert_eq!(domain.failed_rounds(), 1);
+
+        let outer = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = CleansUpOnDrop(domain.clone());
+            panic!("outer"); // unwinding starts; `_guard` drops → cleanup() during the unwind
+        }))
+        .expect_err("the outer panic was lost");
+        assert_eq!(
+            outer.downcast_ref::<&str>(),
+            Some(&"outer"),
+            "cleanup during unwinding replaced the outer panic"
+        );
+
+        let kept = catch_unwind(AssertUnwindSafe(|| domain.cleanup()))
+            .expect_err("the kept payload was not re-raised later");
+        assert_eq!(kept.downcast_ref::<&str>(), Some(&"boom"));
+    }
+
+    /// An object whose `reclaim` blocks until the test says go: it holds a round open for as
+    /// long as the test wants, and reports when it entered.
+    struct Blocker {
+        link: RetireLink,
+        entered: std::sync::mpsc::Sender<()>,
+        go: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    unsafe impl Retirable for Blocker {
+        fn retire_link(&self) -> &RetireLink {
+            &self.link
+        }
+        unsafe fn reclaim(ptr: *mut Self) {
+            // SAFETY: `ptr` came from `Box::into_raw` and is freed once, here.
+            let blocker = *unsafe { Box::from_raw(ptr) };
+            let _ = blocker.entered.send(());
+            let _ = blocker.go.lock().unwrap().recv(); // blocks the round until the test sends
+            blocker.drops.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `cleanup()` waits for the round that is already running: that round may have taken
+    /// (`take_all`) objects retired before the call and still be freeing them. Thread B's
+    /// round blocks inside a `reclaim`; `cleanup` from another thread must not return while
+    /// it does. Once B is released, `cleanup` returns and everything retired before it is
+    /// freed.
+    ///
+    /// Negative control (run 2026-12-13): the `Cleanup` branch of `RoundJob::run` without
+    /// `round_lock` → `cleanup` returns while B's round is still blocked.
+    #[test]
+    fn cleanup_waits_for_the_round_already_running() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let domain = Domain::new(FreeAll::new(a_round_every(20))); // inline: B's round runs on B
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+
+        // Thread B: 19 nodes + a Blocker; the 20th retire starts a round that blocks inside
+        // the Blocker's reclaim, with the 19 nodes already taken off the pile.
+        let b = {
+            let (domain, drops, go_rx) = (domain.clone(), drops.clone(), go_rx.clone());
+            std::thread::spawn(move || {
+                let blocker = Box::into_raw(Box::new(Blocker {
+                    link: RetireLink::new(),
+                    entered: entered_tx,
+                    go: go_rx,
+                    drops: drops.clone(),
+                }));
+                // SAFETY: `blocker` is new, reachable from no root, retired once, not used again.
+                unsafe { domain.retire(blocker) }; // first on the pile: freed first by the round
+                for i in 0..19 {
+                    let node = Box::into_raw(Node::boxed(i, &drops));
+                    // SAFETY: as above.
+                    unsafe { domain.retire(node) };
+                }
+            })
+        };
+        entered_rx.recv().unwrap(); // B's round is running and blocked
+
+        // cleanup on another thread: it must wait for B's round.
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let c = {
+            let (domain, cleaned) = (domain.clone(), cleaned.clone());
+            std::thread::spawn(move || {
+                domain.cleanup();
+                cleaned.store(true, Ordering::Release);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !cleaned.load(Ordering::Acquire),
+            "cleanup returned while B's round was still running"
+        );
+        assert!(drops.load(Relaxed) < 20, "B's round finished while blocked?");
+
+        // Release B: its round finishes, then cleanup's round runs and cleanup returns.
+        go_tx.send(()).unwrap();
+        b.join().unwrap();
+        c.join().unwrap();
+        assert!(cleaned.load(Ordering::Acquire));
+        assert_eq!(drops.load(Relaxed), 20, "something retired before cleanup was not freed");
+    }
+
+    /// One round at a time. While thread A's round is blocked, thread C's 40 retires start a
+    /// round that finds the lock busy. It must step aside: free nothing (C's pile is full, so a
+    /// round that ran would show on `drops_c`), end its round, and give its count back. The
+    /// count coming back is what makes the step-aside safe — the next count update starts a
+    /// round that frees C's objects. The test checks that directly, without `cleanup`.
+    ///
+    /// Negative controls (run 2026-12-13): `try_lock` → `lock`: C's round waits on the lock,
+    /// `c.join()` never returns, the test hangs (20 s timeout). Step-aside without
+    /// `abandon_round`: C's count is lost, the later retires start no round, `drops_c` stays 0.
+    #[test]
+    fn a_round_that_collides_with_a_running_round_steps_aside() {
+        const N: usize = 40; // = round_threshold: a multiple of the 20-retire count batch
+        let (drops_a, drops_c) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let domain = Domain::new(FreeAll::new(a_round_every(N)));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+
+        // Thread A: a Blocker + N-1 nodes; the N-th retire starts a round that blocks inside
+        // the Blocker's reclaim, holding the round lock.
+        let a = {
+            let (domain, drops, go_rx) = (domain.clone(), drops_a.clone(), go_rx.clone());
+            std::thread::spawn(move || {
+                let blocker = Box::into_raw(Box::new(Blocker {
+                    link: RetireLink::new(),
+                    entered: entered_tx,
+                    go: go_rx,
+                    drops: drops.clone(),
+                }));
+                // SAFETY: `blocker` is new, reachable from no root, retired once, not used again.
+                unsafe { domain.retire(blocker) };
+                for i in 0..N - 1 {
+                    let node = Box::into_raw(Node::boxed(i as u64, &drops));
+                    // SAFETY: as above.
+                    unsafe { domain.retire(node) };
+                }
+            })
+        };
+        entered_rx.recv().unwrap(); // A's round is running and blocked
+
+        // Thread C: N retires onto C's own pile → a round that must step aside.
+        let retire_on_c = |n: usize, drops: &Arc<AtomicUsize>| {
+            let (domain, drops) = (domain.clone(), drops.clone());
+            std::thread::spawn(move || {
+                for i in 0..n {
+                    let node = Box::into_raw(Node::boxed(100 + i as u64, &drops));
+                    // SAFETY: as above.
+                    unsafe { domain.retire(node) };
+                }
+            })
+            .join()
+            .unwrap() // returns at once: C's round did not wait for A's
+        };
+        retire_on_c(N, &drops_c);
+        assert_eq!(drops_c.load(Relaxed), 0, "C's round ran beside A's");
+        assert_eq!(
+            domain.inner.scheme.rounds_in_progress(),
+            1,
+            "C's round did not end when it stepped aside"
+        );
+
+        // Release A. Its round frees A's N; C's N stay on C's pile.
+        go_tx.send(()).unwrap();
+        a.join().unwrap();
+        assert_eq!(drops_a.load(Relaxed), N, "A's round did not free A's objects");
+        assert_eq!(drops_c.load(Relaxed), 0, "A's round took C's pile?");
+
+        // C's count came back (N, at the threshold), and A's round ended with taken − freed
+        // = 0, so the very next count update starts a round — which frees C's N.
+        let drops_more = Arc::new(AtomicUsize::new(0));
+        retire_on_c(20, &drops_more); // one count batch, on a fresh thread → a round
+        assert_eq!(
+            drops_c.load(Relaxed),
+            N,
+            "C's count was lost when its round stepped aside: no round came"
+        );
     }
 }

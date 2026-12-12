@@ -3,9 +3,34 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Where a domain's rounds run, and who calls its ticks.
+///
+/// Two come with the crate: [`InlineExecutor`] (used by [`Domain::new`](crate::Domain::new))
+/// runs each job on the calling thread; [`ThreadExecutor`] runs them on one background thread
+/// and ticks its domains on a timer. An application may bring its own.
+///
+/// # Contract
+///
+/// Every implementation must:
+///
+/// 1. **never wait in `execute` for other jobs:** queue the job, or run it right away;
+/// 2. **accept `execute` from inside a job it is running** (a round that starts another round):
+///    that job runs *after* the current one, never nested inside it;
+/// 3. **while any domain holds it, run every job it accepts, exactly once.** A job is dropped
+///    without running — and is then abandoned, by its `Drop` — only when the executor shuts
+///    down. [`Domain::cleanup`](crate::Domain::cleanup) relies on this: it waits for a job it
+///    submitted;
+/// 4. **hold ticks only as `Weak`**, call `tick` from time to time (or never, for an executor
+///    without a timer), and drop a tick once it no longer upgrades.
+///
+/// A job never panics (the domain catches and records everything inside it), so an executor
+/// needs no `catch_unwind`.
 pub trait Executor: Send + Sync + 'static {
+    /// Runs `job` once, now or later, on any thread. See the contract above.
     fn execute(&self, job: Job);
 
+    /// Registers a domain to be ticked: the executor should call [`Tick::tick`] on it from
+    /// time to time, so the domain can check its deadline even when nobody retires.
     fn add_tick(&self, tick: Weak<dyn Tick>);
 }
 
