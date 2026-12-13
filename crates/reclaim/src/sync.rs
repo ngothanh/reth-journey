@@ -9,6 +9,13 @@ pub(crate) use core::sync::atomic::{
 #[cfg(not(loom))]
 pub(crate) use std::thread_local;
 
+/// The current thread and its handle, for a waiter that parks and is unparked. Under loom
+/// these are loom's, so a model can explore the park/unpark handoff.
+#[cfg(not(loom))]
+pub(crate) use std::thread::{current, Thread};
+#[cfg(loom)]
+pub(crate) use loom::thread::{current, Thread};
+
 #[cfg(loom)]
 pub(crate) use loom::thread_local;
 

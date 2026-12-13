@@ -189,7 +189,7 @@ impl<T> Slot<T> {
     }
 }
 
-impl<T: Send, R: Reclaimer> SegQueue<T, R> {
+impl<T: Send, R: Reclaimer + Send + Sync + 'static> SegQueue<T, R> {
     fn head(&self) -> &AtomicPtr<Segment<T>> {
         // SAFETY: opening `self.head` needs a live `AtomicPtr` behind it.
         // The address came from `Box::into_raw` in `new` and is never changed.

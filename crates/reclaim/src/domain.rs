@@ -10,8 +10,9 @@ use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
+use crate::sync::{current, Thread};
+#[cfg(not(loom))]
 use std::thread;
-use std::thread::Thread;
 use std::time::Duration;
 
 pub struct Domain<R> {
@@ -397,6 +398,7 @@ impl Drop for RestoreInRound {
     }
 }
 
+#[cfg(not(loom))]
 const PARK_DURATION: Duration = Duration::from_millis(1);
 
 struct Completion {
@@ -408,22 +410,34 @@ impl Completion {
     fn new() -> Self {
         Self {
             done: AtomicBool::new(false),
-            waiter: thread::current(),
+            waiter: current(),
         }
     }
 
+    /// Marks the round done and wakes the waiter.
+    ///
+    /// `Release` here and `Acquire` in `wait()` carry "everything the round freed" to the
+    /// waiter on every path — including the fast path where `wait()` sees `done` on its first
+    /// load and never parks, and a timeout wake. `unpark`/`park` also synchronize (std documents
+    /// unpark as Release, park as Acquire), but only for a `park` that consumes the token, so
+    /// they cannot be what the guarantee rests on.
     fn complete(&self) {
-        self.done.store(true, Ordering::Relaxed);
+        self.done.store(true, Ordering::Release);
         self.waiter.unpark();
     }
 
     fn wait(&self) {
         loop {
-            if self.done.load(Ordering::Relaxed) {
+            if self.done.load(Ordering::Acquire) {
                 break;
             }
 
+            // std: sleep until unparked (or 1 ms, so a missed unpark costs 1 ms, never a hang).
+            #[cfg(not(loom))]
             thread::park_timeout(PARK_DURATION);
+            // loom has no park_timeout: yield, so the model explores the completer's steps.
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
     }
 }
@@ -1431,5 +1445,63 @@ mod tests {
             N,
             "C's count was lost when its round stepped aside: no round came"
         );
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::Completion;
+    use crate::sync::UnsafeCell;
+    use std::sync::Arc;
+
+    /// The `Completion` handoff: T2 does a round's work (writes the witness), then
+    /// `complete()`; the waiter `wait()`s, then reads the witness. The write must be visible
+    /// after `wait()` — that is what `cleanup`'s promise rests on. The witness is a loom
+    /// `UnsafeCell`, so loom checks the write/read pair for a happens-before edge.
+    ///
+    /// Results (2026-12-14), `Relaxed`/`Relaxed` as first written: **green** — because loom's
+    /// `unpark` joins the unparker's causality into the target at once, which is stronger
+    /// than std (std: Release/Acquire only for a `park` that consumes the token; the fast path
+    /// and a timeout wake get nothing). With `unpark` removed, `Relaxed`/`Relaxed` is **red**
+    /// (causality violation at the witness read) and `Release`/`Acquire` is green. So the
+    /// atomics carry the edge, and this model runs the handoff **without** `unpark` to test
+    /// exactly that. Negative control: either side back to `Relaxed` → red.
+    fn handoff(unpark: bool) {
+        loom::model(move || {
+            let completion = Arc::new(Completion::new()); // the waiter is the model's main thread
+            let witness = Arc::new(UnsafeCell::new(0usize));
+
+            let t2 = {
+                let (completion, witness) = (completion.clone(), witness.clone());
+                loom::thread::spawn(move || {
+                    // SAFETY: the only write; the read below is ordered after it by
+                    // `complete()`/`wait()` — or is not, which is what the model checks.
+                    witness.with_mut(|p| unsafe { *p = 42 }); // the round's work
+                    if unpark {
+                        completion.complete(); // publish, as `RoundJob::run` does
+                    } else {
+                        completion.done.store(true, crate::sync::Ordering::Release); // the store alone
+                    }
+                })
+            };
+
+            completion.wait(); // observe
+            // SAFETY: as above.
+            let seen = witness.with(|p| unsafe { *p });
+            assert_eq!(seen, 42, "the round's work is not visible after wait()");
+            t2.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn completion_hands_over_the_rounds_work() {
+        handoff(true);
+    }
+
+    /// The same handoff with no `unpark`: only the `done` atomics can order the read after
+    /// the write. This is the model that tests `Release`/`Acquire`.
+    #[test]
+    fn completion_atomics_alone_hand_over_the_rounds_work() {
+        handoff(false);
     }
 }

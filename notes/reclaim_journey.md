@@ -1430,3 +1430,65 @@ lock because its queues are FIFO per worker; our rounds are not per-queue work (
 examines every pile), so two rounds of one domain racing on `take_all` lose almost nothing by
 being serialized. Offload mode already is `rcu_barrier`: `ThreadExecutor` runs jobs in order,
 and `cleanup`'s job is the marker.
+
+## 47. "The step seems not natural": the seam that one-round-at-a-time leaves (2026-12-13)
+
+**What happened** — B6's test for the round lock: while A's round is blocked, C's 40 retires
+start a round that must *step aside* (free nothing, end, give its count back), and the test
+proves the count survived by poking the trigger with 20 more retires and watching C's 40 get
+freed by *that* round. The learner's first objection was sharp: the earlier version only
+showed C's round ended, not why that was safe — nothing checked the count hand-back. The
+rewrite fixed it (three negative controls: `lock` for `try_lock` hangs; `forget(round)` is
+caught by `rounds_in_progress`; running the round beside A's is caught by `drops_c`). Then:
+"I got the point, just the step seems not natural to myself."
+
+**Why it is unnatural, honestly** — no user would ever think "a round that collides hands its
+count back". It exists only because of the design cost accepted in entry 46: a domain runs one
+round at a time so that `cleanup` can watch only its own round. Tests of a mechanism look like
+the mechanism. The cost it reflects is real and documented on `Domain::new`: inline, two
+colliding rounds leave one doing nothing, and its objects wait for the next trigger — up to
+about twice `max_round_interval`. Offload mode never hits it (one thread runs rounds).
+
+**Follow-up, not for C4** — a cleaner mechanism: the colliding round *merges* into the running
+one — a `round_pending` flag the running round checks before releasing the lock, looping once
+more if set. No count hand-back, no stale objects, and the test becomes "C's objects are freed
+by A's round once A is released". More code in `run`, a simpler story. Decide after C4.
+
+**Test-writing lesson, teacher's** — one shared `drops` counter across A and C hid *whose*
+objects a number came from (A's LIFO pile had already freed 19 before its Blocker blocked);
+one counter per thread made every assertion exact. And a negative-control script that silently
+fails to apply (rustfmt had reflowed the text it matched) looks exactly like a passing control:
+check the exit code of the change, not only the test's.
+
+## 48. The loom model that was green for the wrong reason (2026-12-14)
+
+**The model** — `Completion`: T2 writes a loom `UnsafeCell` witness (the round's work), then
+`complete()`; main `wait()`s, then reads the witness. With the learner's `Relaxed` store and
+`Relaxed` load, loom was **green**. The prediction had been red.
+
+**Why green** — `complete()` also calls `waiter.unpark()`, and loom's `rt::thread::unpark`
+does `causality.join(&unparker.causality)` into the target thread **at the moment of unpark**,
+parked or not. So the witness write reached the waiter through `unpark`, and the `Relaxed`
+atomics contributed nothing. Removing the `unpark` turned the same model **red** (causality
+violation at the witness read); `Release`/`Acquire` with no `unpark` was green.
+
+**Why that is still a bug in the std program** — std documents (`thread/functions.rs`,
+"Memory Ordering") that `unpark` is a Release and `park` the matching Acquire, but only for a
+`park` that *consumes the token*. `wait()` is `loop { load; park_timeout }`: on the fast path
+(`complete()` before `wait()` starts) the first load sees `true` and nothing ever parks; on a
+timeout wake, the loop reloads with no token consumed. Neither path gets the unpark edge, so a
+`Relaxed` load there can see `done` and still read stale frees. Loom's unpark is stronger than
+std's, so the model over-approximated; the `yield_now` substitution for `park_timeout` (loom
+has no timeout park) hid that nothing parked at all.
+
+**Decided** — the atomics carry the edge: `Release` store in `complete()`, `Acquire` load in
+`wait()`; `unpark` is only the wake-up. The model is now parametric: once with `complete()`
+(as the code runs) and once with the bare store and no `unpark`, which is the one that tests
+the orderings. Negative controls on that model: store back to `Relaxed` → red; load back to
+`Relaxed` → red. Each side is load-bearing.
+
+**Pattern, third sighting** — loom's model of a std primitive differs from std: `join`
+returning before thread-locals drop (42), `unpark` synchronizing without a consuming `park`
+(here), and the 0.7 CAS blind spot from the MPMC build. Rule: when a model is green and you
+predicted red, remove the primitive you suspect of carrying the edge and run again. Green →
+your atomics did nothing.
