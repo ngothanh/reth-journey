@@ -70,15 +70,12 @@ use std::mem::MaybeUninit;
 use std::ptr::null_mut;
 
 mod sync {
-    #[cfg(not(loom))]
-    pub(super) use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-
+    pub(super) use concurrent_utils::sync::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+    // The cell stays local: read with `.get()` on std, `with` under loom.
     #[cfg(not(loom))]
     pub(super) use core::cell::UnsafeCell;
     #[cfg(loom)]
     pub(super) use loom::cell::UnsafeCell;
-    #[cfg(loom)]
-    pub(super) use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 }
 
 use sync::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, UnsafeCell};

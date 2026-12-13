@@ -13,6 +13,7 @@ mod backoff;
 mod cache_padded;
 mod mpmc;
 mod parker;
+pub mod sync;
 
 pub use backoff::Backoff;
 pub use cache_padded::CachePadded;

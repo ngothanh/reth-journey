@@ -137,7 +137,7 @@ two sections after this one.
 | 4 | ✅ **Q3** protect-source restructure → **declared** root set `{head, tail}` — done 2026-10-12, inside Q2: the `Guard` from C1 accepts only a `Root`, so there was no other way to write Q2 | Q1, Q2 | 2.5 h | 15 |
 | 5 | **C2** retired list — sharded, batch push, **double-retire detection** | C1 | 9 h | 24 |
 | 6 | **C3** registry — immortal **padded** per-thread records | C2 | 4.5 h | 28.5 |
-| 7 | **C4** `Domain<R>` — triggers, executor, flattener, **`cleanup`, teardown** | C3 | 15 h | 43.5 |
+| 7 | ✅ **C4** `Domain<R>` — triggers, executor, flattener, **`cleanup`, teardown** — done 2026-12-14 (`plan/reclaim_c4.md`; 26.5 h planned at close of design) | C3 | 15 h | 43.5 |
 | 8 | **C5** hazard pointers — hashed guarded set, fence interface | C4 | 18.5 h | 62 |
 | 9 | **C10** link counting, **and the debug reachability walk** | C5 | 13 h | 75 |
 | 10 | **C11** cohorts — per-structure retired lists, teardown | C4, C10 | 6 h | 81 |

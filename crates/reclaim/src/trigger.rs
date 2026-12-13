@@ -1,5 +1,5 @@
 use crate::clock::now_ns;
-use crate::sync::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use concurrent_utils::sync::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use concurrent_utils::CachePadded;
 
 
@@ -42,8 +42,11 @@ impl Trigger {
         threshold: isize,
         now: impl FnOnce() -> u64,
     ) -> Option<Round> {
-        let mut count = self.count.fetch_add(num, Ordering::Relaxed) + num;
-        if count > self.soft_limit {
+        let before = self.count.fetch_add(num, Ordering::Relaxed);
+        let mut count = before + num;
+        // A warning per CROSSING of the soft limit, not per check above it: a count that sits
+        // above the limit for a thousand retires is one event, not a thousand.
+        if before <= self.soft_limit && count > self.soft_limit {
             self.too_large.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -90,6 +93,12 @@ impl Trigger {
         self.owned_rounds.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// How many times the count crossed `retired_objects_soft_limit` upward: rounds were not
+    /// keeping up with retires. A warning, never a limit on behavior.
+    pub(crate) fn too_large_warnings(&self) -> usize {
+        self.too_large.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn owned_rounds(&self) -> usize {
         self.owned_rounds.load(Ordering::Relaxed)
     }
@@ -104,7 +113,7 @@ impl Trigger {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use crate::clock::now_ns;
-    use crate::sync::Ordering;
+    use concurrent_utils::sync::Ordering;
     use crate::trigger::Trigger;
     use crate::ReclaimConfig;
     const THRESHOLD: isize = ReclaimConfig::DEFAULT.round_threshold as isize;
@@ -230,6 +239,35 @@ mod tests {
         assert_eq!(trigger.due.load(Ordering::Relaxed), due + PERIOD_NS);
     }
 
+    /// The soft limit warns once per crossing. Count 999_990, then +20 crosses 100_000 → one
+    /// warning; 50 more retires above the limit add none; a round brings the count back down
+    /// and a fresh crossing warns again.
+    ///
+    /// Negative control (run 2026-12-14): the old per-check test (`count > limit`) gives 3
+    /// warnings after the 50 extra retires, not 1.
+    #[test]
+    fn the_soft_limit_warns_once_per_crossing() {
+        let limit = ReclaimConfig::DEFAULT.retired_objects_soft_limit as isize;
+        let huge = ReclaimConfig::DEFAULT.round_threshold as isize * 1_000; // never a count round
+        let trigger = Trigger::new(&ReclaimConfig::DEFAULT);
+        let far = || 0u64; // never past the due time
+
+        trigger.count.store(limit - 10, Ordering::Relaxed);
+        assert!(trigger.on_retire(20, huge, far).is_none()); // crosses: limit + 10
+        assert_eq!(trigger.too_large_warnings(), 1);
+
+        for _ in 0..50 {
+            assert!(trigger.on_retire(1, huge, far).is_none()); // stays above: no new warning
+        }
+        assert_eq!(trigger.too_large_warnings(), 1, "warned per check, not per crossing");
+
+        let round = trigger.take_now(far); // a round takes everything: back to 0
+        let taken = round.taken();
+        trigger.end_round(round, taken);
+        assert!(trigger.on_retire(limit + 1, huge, far).is_none()); // a second crossing
+        assert_eq!(trigger.too_large_warnings(), 2);
+    }
+
     #[test]
     fn a_time_round_runs_even_when_the_count_is_not_positive() {
         //given: −2, two late `+1`s still to land
@@ -270,7 +308,7 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_test {
     use crate::clock::now_ns;
-    use crate::sync::Ordering;
+    use concurrent_utils::sync::Ordering;
     use crate::trigger::Trigger;
     use crate::ReclaimConfig;
     const THRESHOLD: isize = ReclaimConfig::DEFAULT.round_threshold as isize;

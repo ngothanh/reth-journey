@@ -1492,3 +1492,28 @@ returning before thread-locals drop (42), `unpark` synchronizing without a consu
 (here), and the 0.7 CAS blind spot from the MPMC build. Rule: when a model is green and you
 predicted red, remove the primitive you suspect of carrying the edge and run again. Green →
 your atomics did nothing.
+
+## 49. C4 closed (2026-12-14)
+
+**State** — `reclaim`: 110 std tests, 19 loom models, Miri clean. B7 added the shared loom
+shim (`concurrent-utils::sync`, journal 48's caveat recorded in its doc), `too_large` as
+crossings, `Round` exported, `Domain::<Leak>::global()`, and the teardown test — the one that
+proves the last handle frees every pile including the orphan (Miri; control: an empty
+`FreeAll::drop` trips `ThreadPiles`' "a pile still held objects" assertion).
+
+**What the shim move found** — the three crates had three shims that disagreed on purpose:
+`reclaim` wrapped `UnsafeCell` in loom's `with` shape on both builds; `concurrent` and
+`concurrent-utils` used raw `.get()` on std and `with` under loom, so a shared cell could not
+replace theirs; `rw_lock` must keep std's cell even under loom because its guards hand out
+`&T` past any closure. So "one source of truth" became "one source for atomics, `Arc`,
+threads, `thread_local!`, and the `with`-shaped cell, with the exceptions named in the shim's
+doc". A merge that deletes every local shim would have been wrong.
+
+**Not C4's** — 14 pre-existing loom failures in `concurrent` (`atomic_cell`, `seg_queue`),
+confirmed on the pre-change tree. `seg_queue`'s are the known reclamation-blocked state; the
+`atomic_cell` ones are unexamined.
+
+**For the blog** — the C4 story is entries 28–49. Deep (per the triage rule): 33 (the bench
+that made per-thread piles), 40 (freeing through a `&` is UB), 41–42 (loom red/green, the
+false positive), 44 (executor contract), 46–47 (`cleanup`'s bounded wait, the seam), 48 (loom's
+`unpark` is not std's). Light: config names, `Job`/`JobBody`, the helper layout.

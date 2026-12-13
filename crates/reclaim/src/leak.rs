@@ -95,6 +95,7 @@ mod tests {
     #[test]
     fn a_retired_object_is_never_reclaimed() {
         let drops = Arc::new(AtomicUsize::new(0));
+        let mut nodes = Vec::new();
 
         {
             let leak = Leak::new();
@@ -103,13 +104,22 @@ mod tests {
                     link: RetireLink::new(),
                     drops: Arc::clone(&drops),
                 }));
-                // SAFETY: the node is in no root, it is retired once, and
-                // this test does not use it again.
+                nodes.push(node);
+                // SAFETY: the node is in no root, it is retired once, and the
+                // scheme never touches it again — `Leak` keeps no pile.
                 unsafe { leak.retire(node) };
             }
         } // the scheme goes away here
 
         // Not while the scheme lived, and not when it went away either.
         assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // The leak IS the behavior under test. Free the nodes by hand so Miri's leak check
+        // stays on for the whole crate instead of being switched off for this one feature.
+        for node in nodes {
+            // SAFETY: `Leak` never freed or kept these; the test still owns them.
+            unsafe { drop(Box::from_raw(node)) };
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 }

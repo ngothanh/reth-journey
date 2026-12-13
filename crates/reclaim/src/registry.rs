@@ -1,4 +1,4 @@
-use crate::sync::{AtomicBool, AtomicPtr, Ordering, UnsafeCell};
+use concurrent_utils::sync::{AtomicBool, AtomicPtr, Ordering, UnsafeCell};
 use concurrent_utils::CachePadded;
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut};
@@ -170,7 +170,7 @@ impl<P: Payload> Record<P> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use crate::registry::{Record, Registry};
-    use crate::sync::{AtomicPtr, Ordering};
+    use concurrent_utils::sync::{AtomicPtr, Ordering};
     use concurrent_utils::CachePadded;
     use std::ptr::null_mut;
 
@@ -273,7 +273,7 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use crate::registry::Registry;
-    use crate::sync::{AtomicPtr, Ordering};
+    use concurrent_utils::sync::{AtomicPtr, Ordering};
     use crate::test_support::Arc;
 
     /// Two threads claim at once from a registry with one free record. Whatever the

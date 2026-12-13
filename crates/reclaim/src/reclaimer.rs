@@ -1,4 +1,6 @@
-use crate::trigger::Round;
+/// One round a caller owns: handed out by [`Reclaimer::retire`], [`Reclaimer::tick`] or
+/// [`Reclaimer::take_round_now`], and ended by `run_round` or `abandon_round`, once.
+pub use crate::trigger::Round;
 use crate::Guard;
 use crate::Retirable;
 
@@ -60,7 +62,8 @@ use crate::Retirable;
 ///     }
 /// }
 ///
-/// fn pop<R: Reclaimer>(
+/// // The bounds every scheme meets: a domain is shared across threads and runs rounds on them.
+/// fn pop<R: Reclaimer + Send + Sync + 'static>(
 ///     domain: &Domain<R>,
 ///     head: &AtomicPtr<Node>,
 ///     root: &Root<Node>,

@@ -1,5 +1,5 @@
 use crate::root::Root;
-use crate::sync::Ordering;
+use concurrent_utils::sync::Ordering;
 pub trait Guard {
     fn try_protect<T>(&mut self, addr: *mut T, root: &Root<T>) -> Result<*mut T, *mut T>;
 

@@ -3,19 +3,17 @@ use core::mem::MaybeUninit;
 /// Loom/std shim: under `--cfg loom`, loom swaps in instrumented atomics, cell, and Arc so the
 /// 2-thread loom test can explore reorderings. Mirrors `atomic_cell.rs` / `once_flag.rs`.
 mod sync {
+    pub(super) use concurrent_utils::sync::{AtomicUsize, Ordering};
+    // This crate's own `Arc` on std; loom's under loom (through the shared shim).
     #[cfg(not(loom))]
     pub(super) use crate::arc::Arc;
+    #[cfg(loom)]
+    pub(super) use concurrent_utils::sync::Arc;
+    // The cell stays local: read with `.get()` on std, `with` under loom.
     #[cfg(not(loom))]
     pub(super) use core::cell::UnsafeCell;
-    #[cfg(not(loom))]
-    pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
-
     #[cfg(loom)]
     pub(super) use loom::cell::UnsafeCell;
-    #[cfg(loom)]
-    pub(super) use loom::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(loom)]
-    pub(super) use loom::sync::Arc;
 }
 
 use sync::{Arc, AtomicUsize, Ordering, UnsafeCell};

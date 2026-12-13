@@ -1,6 +1,6 @@
 //! Objects shared by the unit tests and the loom models.
 
-use crate::sync::{AtomicUsize, Ordering};
+use concurrent_utils::sync::{AtomicUsize, Ordering};
 use crate::{Domain, Executor, Job, Retirable, RetireLink, Tick};
 use std::cell;
 

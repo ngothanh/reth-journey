@@ -546,3 +546,13 @@ chain; FIFO order; a job can defer more jobs; the flag is cleared even when a jo
 - `global()`: never dropped; one per concrete scheme (no generic statics).
 - Found while writing signatures: the dispatch (who pays) lives in `Domain`, which has the
   `Arc`; the scheme's `retire` returns `Option<Round>`; `Round` is a non-`Clone` token.
+
+## Status (2026-12-14): C4 complete
+
+All of A1–A7 and B1–B7 done. `reclaim` lib: 110 std tests, 19 loom models, Miri clean on every
+test that touches memory. Planned 26.5 h; real effort was higher (see journal 43 on the
+design passes). What C4 leaves for C5: the `Reclaimer` contract (`run_round` examines every
+pile; `cleanup` frees everything retired before the call except reader-protected objects),
+the `Executor` contract, `ReclaimConfig`, and the one-round-at-a-time rule with its step-aside
+seam (journal 47; a merge alternative is noted there). PR-track candidate: loom's `unpark`
+divergence from std (journal 48). Blog parts for C4: from journal entries 28–49.

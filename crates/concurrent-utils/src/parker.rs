@@ -3,15 +3,7 @@ mod sync {
     // std + the `atomic-wait` crate. Under `--cfg loom` they must ALL be routed
     // through loom so the model checker can intercept every memory operation —
     // a single std atomic that slips through makes loom blind to that access.
-    #[cfg(not(loom))]
-    pub(super) use core::sync::atomic::{AtomicU32, Ordering};
-    #[cfg(not(loom))]
-    pub(super) use std::sync::Arc;
-
-    #[cfg(loom)]
-    pub(super) use loom::sync::atomic::{AtomicU32, Ordering};
-    #[cfg(loom)]
-    pub(super) use loom::sync::Arc;
+    pub(super) use crate::sync::{Arc, AtomicU32, Ordering};
 
     #[cfg(not(loom))]
     pub(super) fn wait(atomic: &AtomicU32, expected: u32) {

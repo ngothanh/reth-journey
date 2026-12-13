@@ -1,6 +1,6 @@
-use crate::sync::AtomicPtr;
+use concurrent_utils::sync::AtomicPtr;
 #[cfg(debug_assertions)]
-use crate::sync::Ordering;
+use concurrent_utils::sync::Ordering;
 #[cfg(debug_assertions)]
 use std::ops::Not;
 #[cfg(debug_assertions)]

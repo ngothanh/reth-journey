@@ -1,8 +1,8 @@
 use crate::executor::{Executor, InlineExecutor, Job, JobBody};
 use crate::root::RootRegistry;
-use crate::sync::{AtomicBool, AtomicPtr};
+use concurrent_utils::sync::{AtomicBool, AtomicPtr};
 use crate::trigger::Round;
-use crate::{Reclaimer, Retirable, Root, ThreadExecutor, Tick};
+use crate::{Leak, Reclaimer, Retirable, Root, ThreadExecutor, Tick};
 #[cfg(loom)]
 use loom::thread_local;
 use std::any::Any;
@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
-use crate::sync::{current, Thread};
+use concurrent_utils::sync::{current, Thread};
 #[cfg(not(loom))]
 use std::thread;
 use std::time::Duration;
@@ -213,6 +213,16 @@ impl<R> Domain<R> {
     /// One failed round can hold several: see [`Domain::failed_rounds`].
     pub fn failed_reclaims(&self) -> usize {
         self.inner.failed_reclaims.load(Ordering::Relaxed)
+    }
+}
+
+impl Domain<Leak> {
+    /// The process-wide domain that never frees anything: for code that retires but never
+    /// needs the memory back before the process ends. Made on first use; never dropped, so
+    /// the `reclaim` side effects of what was retired into it never run.
+    pub fn global() -> &'static Domain<Leak> {
+        static GLOBAL: std::sync::OnceLock<Domain<Leak>> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(|| Domain::new(Leak::new()))
     }
 }
 
@@ -550,7 +560,7 @@ mod tests {
             let _root = unsafe { domain.declare_root(&head) };
 
             // What a correct structure does: first move the root away...
-            head.store(null_mut(), crate::sync::Ordering::Release);
+            head.store(null_mut(), concurrent_utils::sync::Ordering::Release);
             // ...then retire.
             // SAFETY: no root holds the node now, it is retired once, and
             // this test does not use it again.
@@ -1446,12 +1456,61 @@ mod tests {
             "C's count was lost when its round stepped aside: no round came"
         );
     }
+
+    /// The last handle is dropped with objects still waiting on the piles, no round having
+    /// run: the scheme's teardown frees them all. Run under Miri for the leak check — this is
+    /// the test that proves teardown frees every pile, the orphan included.
+    ///
+    /// Negative control (run 2026-12-14, Miri): `FreeAll::drop` doing nothing → the
+    /// `ThreadPiles` debug assertion "a pile still held objects", and Miri reports 7 leaks.
+    #[test]
+    fn dropping_the_last_handle_frees_what_was_still_on_the_piles() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let domain = Domain::new(FreeAll::new(no_time_rounds()));
+            let other = domain.clone();
+            // Two threads' piles, plus the orphan via a retire during thread exit (see
+            // `a_round_frees_what_was_retired_during_thread_exit` for the mechanism).
+            for i in 0..3 {
+                let node = Box::into_raw(Node::boxed(i, &drops));
+                // SAFETY: `node` is new, reachable from no root, retired once, not used again.
+                unsafe { domain.retire(node) };
+            }
+            {
+                let (domain, drops) = (other.clone(), drops.clone());
+                std::thread::spawn(move || {
+                    for i in 10..14 {
+                        let node = Box::into_raw(Node::boxed(i, &drops));
+                        // SAFETY: as above.
+                        unsafe { domain.retire(node) };
+                    }
+                })
+                .join()
+                .unwrap();
+            }
+            assert_eq!(drops.load(Relaxed), 0, "freed before any handle dropped");
+            drop(other);
+            assert_eq!(drops.load(Relaxed), 0, "freed while a handle was still alive");
+        } // `domain`, the last handle, drops here
+        assert_eq!(drops.load(Relaxed), 7, "teardown left objects on a pile");
+    }
+
+    /// `Domain::global()` is one domain for the whole process.
+    #[test]
+    fn global_is_one_domain() {
+        let a = Domain::global() as *const Domain<Leak> as usize;
+        let b = std::thread::spawn(|| Domain::global() as *const Domain<Leak> as usize)
+            .join()
+            .unwrap();
+        assert_eq!(a, b);
+    }
+
 }
 
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::Completion;
-    use crate::sync::UnsafeCell;
+    use concurrent_utils::sync::UnsafeCell;
     use std::sync::Arc;
 
     /// The `Completion` handoff: T2 does a round's work (writes the witness), then
@@ -1480,7 +1539,7 @@ mod loom_tests {
                     if unpark {
                         completion.complete(); // publish, as `RoundJob::run` does
                     } else {
-                        completion.done.store(true, crate::sync::Ordering::Release); // the store alone
+                        completion.done.store(true, concurrent_utils::sync::Ordering::Release); // the store alone
                     }
                 })
             };

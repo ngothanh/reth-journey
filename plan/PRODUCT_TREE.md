@@ -511,6 +511,9 @@ It comes back, but **thin, and sourced from work already being done**:
 - **Quota: 2–3 merged PRs per product root**, not per week. Target repos follow the product:
   P4 → `crossbeam`/`loom` adjacent; P1 → `alloy-trie`, `reth-trie`; P2 → `revm`; P3 → `reth`, `alloy`;
   P5 → consensus/`stateright` ecosystem. **2026-12-12:** P6 → vLLM, SGLang, LMCache (§16).
+  **2026-12-14, candidate for the P4 slot:** `loom` — `unpark` joins causality into the target even
+  when it is not parked, which is stronger than std's documented rule (Release/Acquire only for a
+  `park` that consumes the token). Repro: `reclaim/src/domain.rs` loom_tests; journal entry 48.
 - **Rule: never grow a PR beyond the mismatch that produced it.** The PR track's job is a credible public
   trail, not a second product.
 - **First visible milestone: P4 v0.5 + its first merged PRs, ~month 3–4** at 30 h/wk. That restores the

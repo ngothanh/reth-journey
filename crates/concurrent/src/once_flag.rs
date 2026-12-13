@@ -1,14 +1,11 @@
 use core::mem::MaybeUninit;
 
+use concurrent_utils::sync::{AtomicU8, Ordering};
+// The cell stays local: read with `.get()` on std, `with` under loom.
 #[cfg(loom)]
 use loom::cell::UnsafeCell;
-#[cfg(loom)]
-use loom::sync::atomic::{AtomicU8, Ordering};
-
 #[cfg(not(loom))]
 use core::cell::UnsafeCell;
-#[cfg(not(loom))]
-use core::sync::atomic::{AtomicU8, Ordering};
 
 const EMPTY: u8 = 0;
 const WRITING: u8 = 1;

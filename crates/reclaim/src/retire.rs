@@ -1,6 +1,6 @@
-use crate::sync::AtomicPtr;
-use crate::sync::Ordering;
-use crate::sync::UnsafeCell;
+use concurrent_utils::sync::AtomicPtr;
+use concurrent_utils::sync::Ordering;
+use concurrent_utils::sync::UnsafeCell;
 use concurrent_utils::CachePadded;
 use core::ptr::null_mut;
 use std::any::Any;
@@ -173,8 +173,9 @@ impl ShardedList {
 /// 1. `retire_link` returns a link that is a field of this same object. It is
 ///    not shared with any other object.
 /// 2. `retire_link` returns the same link every time it is called.
-/// 3. While the object is retired, the object does not read or write the link.
-///    The scheme uses it to chain retired objects together.
+/// 3. From `retire` until `reclaim` returns, the link does not move (the object
+///    is not relocated) and the object does not read or write it. The scheme
+///    uses it to chain retired objects together.
 /// 4. `reclaim` really frees the object, in the way it was allocated: `Box`,
 ///    a pool, an arena. It does not keep the pointer or make it reachable again.
 ///
@@ -1012,7 +1013,7 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use crate::retire::{Chain, RetiredList};
-    use crate::sync::{AtomicUsize, Ordering};
+    use concurrent_utils::sync::{AtomicUsize, Ordering};
     use crate::test_support::{Arc, Node};
 
     #[test]

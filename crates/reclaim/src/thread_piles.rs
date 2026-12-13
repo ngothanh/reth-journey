@@ -1,5 +1,5 @@
 use crate::retire::RetiredList;
-use crate::sync::{AtomicBool, AtomicIsize, AtomicPtr, UnsafeCell};
+use concurrent_utils::sync::{AtomicBool, AtomicIsize, AtomicPtr, UnsafeCell};
 use crate::{Retirable, RetireLink};
 use concurrent_utils::CachePadded;
 use std::cell::RefCell;
@@ -489,7 +489,7 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use crate::retire::RetiredList;
-    use crate::sync::{AtomicUsize, Ordering};
+    use concurrent_utils::sync::{AtomicUsize, Ordering};
     use crate::test_support::{Arc, Node};
     use crate::thread_piles::{ThreadPile, ThreadPiles};
 

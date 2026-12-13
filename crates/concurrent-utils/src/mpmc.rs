@@ -1,15 +1,13 @@
 use core::mem::MaybeUninit;
 
 mod sync {
+    pub(super) use crate::sync::{AtomicUsize, Ordering};
+    // The cell stays local: this file reads it with `.get()` on std (the shared shim's
+    // cell has only the `with` shape) and with `with` under loom.
     #[cfg(not(loom))]
     pub(super) use core::cell::UnsafeCell;
-    #[cfg(not(loom))]
-    pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
-
     #[cfg(loom)]
     pub(super) use loom::cell::UnsafeCell;
-    #[cfg(loom)]
-    pub(super) use loom::sync::atomic::{AtomicUsize, Ordering};
 }
 
 use crate::CachePadded;
